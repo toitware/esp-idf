@@ -425,10 +425,10 @@ void heap_caps_get_info( multi_heap_info_t *info, uint32_t caps )
                 info->lowest_address = hinfo.lowest_address;
                 info->highest_address = hinfo.highest_address;
             } else {
-                if ((char*)info->lowest_address > (char*)hinfo.lowest_address) {
+                if ((uintptr_t)info->lowest_address > (uintptr_t)hinfo.lowest_address) {
                     info->lowest_address = hinfo.lowest_address;
                 }
-                if ((char*)info->highest_address < (char*)hinfo.highest_address) {
+                if ((uintptr_t)info->highest_address < (uintptr_t)hinfo.highest_address) {
                    info->highest_address = hinfo.highest_address;
                 }
             }
