@@ -206,6 +206,7 @@ struct rmt_tx_channel_t {
     size_t num_trans_inflight; // indicates the number of transactions that are undergoing but not recycled to ready_queue
     QueueHandle_t trans_queues[RMT_TX_QUEUE_MAX]; // transaction queues
     rmt_tx_trans_desc_t *cur_trans; // points to current transaction
+    _Atomic bool hw_done;           // the ISR has seen (and cleared) the trans_done event of the current transaction
     void *user_data;                // user context
     rmt_tx_done_callback_t on_trans_done; // callback, invoked on trans done
     gdma_link_list_handle_t dma_link;    // DMA link list handle

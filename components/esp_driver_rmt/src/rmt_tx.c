@@ -683,6 +683,7 @@ static void rmt_tx_do_transaction(rmt_tx_channel_t *tx_chan, rmt_tx_trans_desc_t
 
     // update current transaction
     tx_chan->cur_trans = t;
+    atomic_store(&tx_chan->hw_done, false);
 
     // reset RMT encoder before starting a new transaction
     rmt_encoder_reset(t->encoder);
@@ -839,7 +840,9 @@ static esp_err_t rmt_tx_disable(rmt_channel_handle_t channel)
         // we do a trick to stop the undergoing transmission
         // stop interrupt, insert EOF marker to the RMT memory, polling the trans_done event
         memset(channel->hw_mem_base, 0, channel->mem_block_num * SOC_RMT_MEM_WORDS_PER_CHANNEL * sizeof(rmt_symbol_word_t));
-        while (!(rmt_ll_tx_get_interrupt_status_raw(hal->regs, channel_id) & RMT_LL_EVENT_TX_DONE(channel_id))) {}
+        // The transmission may have just finished by itself. In that case the ISR may have cleared the event already.
+        while (!(rmt_ll_tx_get_interrupt_status_raw(hal->regs, channel_id) & RMT_LL_EVENT_TX_DONE(channel_id)) &&
+                !atomic_load(&tx_chan->hw_done)) {}
 #endif
         rmt_ll_clear_interrupt_status(hal->regs, RMT_LL_EVENT_TX_MASK(channel_id));
         portEXIT_CRITICAL(&group->spinlock);
@@ -1075,6 +1078,10 @@ static void rmt_tx_default_isr(void *args)
     bool need_yield = false;
 
     uint32_t status = rmt_ll_tx_get_interrupt_status(hal->regs, channel_id);
+    if (status & RMT_LL_EVENT_TX_DONE(channel_id)) {
+        // must be set before the event is cleared, see `rmt_tx_disable()`
+        atomic_store(&tx_chan->hw_done, true);
+    }
     rmt_ll_clear_interrupt_status(hal->regs, status);
 
     // Tx threshold interrupt
