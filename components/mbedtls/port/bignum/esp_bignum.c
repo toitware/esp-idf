@@ -194,24 +194,82 @@ static mbedtls_mpi_uint modular_inverse(const mbedtls_mpi *M)
  *  R = 2^N (where N=num_bits)
  *  RR = R^2 = 2^(2*N) (where N=num_bits=num_words*32)
  *
- * This calculation is computationally expensive (mbedtls_mpi_mod_mpi)
- * so caller should cache the result where possible.
+ * This calculation is computationally expensive so caller should cache the
+ * result where possible.
+ *
+ * mbedtls_mpi_mod_mpi would need about 5 times the size of RR, which is more than
+ * 5 KB for a modulus of 4096 bits. This function only needs memory for the result.
  *
  * DO NOT call this function while holding esp_mpi_enable_hardware_hw_op().
  *
  */
 static int calculate_rinv(mbedtls_mpi *Rinv, const mbedtls_mpi *M, int num_words)
 {
-    int ret;
-    size_t num_bits = num_words * 32;
-    mbedtls_mpi RR;
-    mbedtls_mpi_init(&RR);
-    MBEDTLS_MPI_CHK(mbedtls_mpi_set_bit(&RR, num_bits * 2, 1));
-    MBEDTLS_MPI_CHK(mbedtls_mpi_mod_mpi(Rinv, &RR, M));
+    int ret = 0;
+    const mbedtls_mpi_uint *m = M->MBEDTLS_PRIVATE(p);
+    const size_t n = bits_to_words(mbedtls_mpi_bitlen(M));
+    if (n == 0) {
+        return MBEDTLS_ERR_MPI_DIVISION_BY_ZERO;
+    }
+
+    /* Start with 2^(32 * (n - 1)). This is at most M, as M has n words. */
+    MBEDTLS_MPI_CHK(mbedtls_mpi_lset(Rinv, 0));
+    MBEDTLS_MPI_CHK(mbedtls_mpi_set_bit(Rinv, (n - 1) * 32, 1));
+    if (mbedtls_mpi_cmp_mpi(Rinv, M) == 0) {
+        return mbedtls_mpi_lset(Rinv, 0);
+    }
+    mbedtls_mpi_uint *x = Rinv->MBEDTLS_PRIVATE(p);
+
+    /* The highest 32 bits of M, starting with the first one that is set. */
+    const int shift = __builtin_clz(m[n - 1]);
+    mbedtls_mpi_uint m_high = m[n - 1] << shift;
+    if (shift != 0 && n > 1) {
+        m_high |= m[n - 2] >> (32 - shift);
+    }
+
+    /* Each round calculates X = X * 2^32 mod M */
+    for (size_t rounds = 2 * num_words - (n - 1); rounds != 0; rounds--) {
+        mbedtls_mpi_uint top = x[n - 1]; /* word n of X */
+        memmove(x + 1, x, (n - 1) * sizeof(x[0]));
+        x[0] = 0;
+
+        /* Estimate the quotient with the highest bits of X and M. As the highest bit of
+         * m_high is set, the estimate is at most 2 too big (Knuth, TAOCP, 4.3.1, theorem B) */
+        uint64_t x_high = ((uint64_t) top << 32) | x[n - 1];
+        if (shift != 0) {
+            x_high = (x_high << shift) | (n > 1 ? x[n - 2] >> (32 - shift) : 0);
+        }
+        mbedtls_mpi_uint q = UINT32_MAX;
+        if ((x_high >> 32) < m_high) {
+            q = x_high / m_high;
+        }
+
+        /* X -= q * M */
+        uint64_t carry = 0;
+        for (size_t i = 0; i < n; i++) {
+            carry += (uint64_t) q * m[i];
+            mbedtls_mpi_uint low = (mbedtls_mpi_uint) carry;
+            carry >>= 32;
+            if (x[i] < low) {
+                carry++;
+            }
+            x[i] -= low;
+        }
+        top -= carry;
+
+        /* If the estimate was too big then X is negative now */
+        while (top != 0) {
+            carry = 0;
+            for (size_t i = 0; i < n; i++) {
+                carry += (uint64_t) x[i] + m[i];
+                x[i] = (mbedtls_mpi_uint) carry;
+                carry >>= 32;
+            }
+            top += carry;
+        }
+    }
 
 cleanup:
-    mbedtls_mpi_free(&RR);
-
     return ret;
 }
 
