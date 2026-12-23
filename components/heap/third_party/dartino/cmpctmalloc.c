@@ -743,6 +743,24 @@ static void cmpct_test_get_info(cmpct_heap_t *heap)
     cmpct_free_impl(heap, p);
 }
 
+// The heap_caps functions use the aligned allocation function for all
+// allocations. Without a special alignment it must use as much memory as malloc.
+static void cmpct_test_natural_alignment(cmpct_heap_t *heap)
+{
+    size_t remaining = heap->remaining;
+    for (size_t size = 1; size < PAGE_SIZE * 2; size++) {
+        void *p = cmpct_malloc_impl(heap, size);
+        ASSERT(p);
+        size_t used_by_malloc = remaining - heap->remaining;
+        cmpct_free_impl(heap, p);
+        p = cmpct_aligned_alloc_impl(heap, size, 4);
+        ASSERT(p);
+        ASSERT(remaining - heap->remaining == used_by_malloc);
+        cmpct_free_impl(heap, p);
+        ASSERT(heap->remaining == remaining);
+    }
+}
+
 static void cmpct_test_realloc(cmpct_heap_t *heap)
 {
     size_t pre_churn_remaining = heap->remaining;
@@ -1372,6 +1390,11 @@ IRAM_ATTR void *cmpct_aligned_alloc_impl(cmpct_heap_t *heap, size_t size, size_t
     // Only allow powers of 2 as alignments.
     if (((alignment - 1) & alignment) != 0) return NULL;
 
+    // Must come before the size check below: cmpct_malloc_impl takes sizes
+    // between one page and 1.5 pages from an arena, instead of rounding them up
+    // to two pages.
+    if (alignment <= NATURAL_ALIGNMENT) return cmpct_malloc_impl(heap, size);
+
     // The page allocator already has the ability to return allocations that
     // are more aligned than the page size.
     if (alignment >= PAGE_SIZE / 2 || size >= PAGE_SIZE / 4 * 3) {
@@ -1384,8 +1407,6 @@ IRAM_ATTR void *cmpct_aligned_alloc_impl(cmpct_heap_t *heap, size_t size, size_t
         unlock(heap);
         return result;
     }
-
-    if (alignment <= NATURAL_ALIGNMENT) return cmpct_malloc_impl(heap, size);
 
     size = ROUND_UP(size, NATURAL_ALIGNMENT);
 
@@ -2056,6 +2077,7 @@ int main(int argc, char *argv[])
     ASSERT(heap_remaining <= heap->size);
     assert_heap_is_empty(heap);
     cmpct_test_get_info(heap);
+    cmpct_test_natural_alignment(heap);
     cmpct_test_realloc(heap);
     cmpct_test_get_back_newly_freed(heap);
     cmpct_test_huge_allocations(heap);
