@@ -1112,14 +1112,15 @@ IRAM_ATTR static void *allocation_tail(cmpct_heap_t *heap, free_t *head, size_t 
     void *result =
         create_allocation_header(block, block_size, get_left_size(block), tag);
     heap->allocated_blocks++;
-    for (int i = 0; i < rounded_up - sizeof(header_t); i += sizeof(int)) {
-        ((int *)(result))[i >> 2] = 0;
-    }
+    unlock(heap);
+    // The memory belongs to the caller now, so clear it without the lock, which
+    // disables interrupts.  The size is a multiple of the word size, so memset
+    // only uses word stores, which matters for IRAM.
+    memset(result, 0, rounded_up - sizeof(header_t));
 #ifdef CMPCT_DEBUG
     memset(result, ALLOC_FILL, size);
     memset(((char *)result) + size, PADDING_FILL, (rounded_up - size) - sizeof(header_t));
 #endif
-    unlock(heap);
     return result;
 }
 
@@ -1342,8 +1343,10 @@ IRAM_ATTR void *cmpct_malloc_impl(cmpct_heap_t *heap, size_t size)
     // Size is (almost) a multiple of page size or just big.
     lock(heap);
     void *tag = GET_THREAD_LOCAL_TAG;
-    void *result = page_alloc(heap, PAGES_FOR_BYTES(size), PAGE_SIZE, tag, /* for_malloc = */ false);
+    size_t pages = PAGES_FOR_BYTES(size);
+    void *result = page_alloc(heap, pages, PAGE_SIZE, tag, /* for_malloc = */ false);
     unlock(heap);
+    if (result != NULL) memset(result, 0, pages << PAGE_SIZE_SHIFT);
     return result;
 }
 
@@ -1359,8 +1362,10 @@ IRAM_ATTR void *cmpct_aligned_alloc_impl(cmpct_heap_t *heap, size_t size, size_t
         // actually wastes even more.
         lock(heap);
         void *tag = GET_THREAD_LOCAL_TAG;
-        void *result = page_alloc(heap, PAGES_FOR_BYTES(size), alignment, tag, /* for_malloc = */ false);
+        size_t pages = PAGES_FOR_BYTES(size);
+        void *result = page_alloc(heap, pages, alignment, tag, /* for_malloc = */ false);
         unlock(heap);
+        if (result != NULL) memset(result, 0, pages << PAGE_SIZE_SHIFT);
         return result;
     }
 
@@ -1473,7 +1478,8 @@ IRAM_ATTR size_t cmpct_get_allocated_size_impl(cmpct_heap_t *heap, void *p)
 }
 
 /* Effectuates a page-based realloc when we have found an overlapping new area
-   big enough for the allocation.
+   big enough for the allocation.  Returns the new location.  The caller must
+   move the data after it has released the lock.
    Called with the lock.  */
 IRAM_ATTR static void *page_grow_allocation(cmpct_heap_t *heap, void *p, size_t old_page, size_t old_pages, size_t new_page, size_t new_pages) {
     heap->pages[new_page].status = PAGE_IN_USE;
@@ -1490,12 +1496,8 @@ IRAM_ATTR static void *page_grow_allocation(cmpct_heap_t *heap, void *p, size_t 
         heap->free_blocks--;
     }
     heap->remaining -= (new_pages - old_pages) << PAGE_SIZE_SHIFT;
-    /* Move the data to the new location.  */
     size_t distance = (old_page - new_page) << PAGE_SIZE_SHIFT;
-    if (distance == 0) return p;
-    uint8_t *destination = (uint8_t *)p - distance;
-    memmove(destination, p, old_pages << PAGE_SIZE_SHIFT);
-    return destination;
+    return (uint8_t *)p - distance;
 }
 
 /* Attempts to grow the current page-based allocation into adjacent pages
@@ -1585,6 +1587,8 @@ IRAM_ATTR void *cmpct_realloc_impl(cmpct_heap_t *heap, void *p, size_t size)
         // the original page-based allocation.
         void *result = realloc_page_allocation(heap, p, size, old_size);
         unlock(heap);
+        // The allocation only moves if it grows into the pages before it.
+        if (result != NULL && result != p) memmove(result, p, old_size);
         return result;
     } else {
         /* We know the old area was not page allocated, which puts an
@@ -1695,7 +1699,8 @@ size_t cmpct_minimum_free_size_impl(cmpct_heap_t *heap)
     return info.minimum_free_bytes;
 }
 
-// Called with the lock.
+// Called with the lock.  Doesn't clear the pages, because that takes long, and
+// the lock disables interrupts.
 IRAM_ATTR static void *page_alloc(cmpct_heap_t *heap, intptr_t pages, uintptr_t alignment, void *tag, bool for_malloc)
 {
     // If pages == 0, then we assume that the caller ran into an integer
@@ -1718,10 +1723,6 @@ IRAM_ATTR static void *page_alloc(cmpct_heap_t *heap, intptr_t pages, uintptr_t 
                 heap->pages[i].tag = tag;
                 for (int j = 1; j < pages; j++) {
                     heap->pages[i + j].status = PAGE_CONTINUED;
-                }
-                void *result = heap->page_base + i * PAGE_SIZE;
-                for (int i = 0; i < pages << PAGE_SIZE_SHIFT; i += sizeof(int)) {
-                    ((int *)(result))[i >> 2] = 0;
                 }
                 if (heap->pages[i + pages].status != PAGE_FREE) {
                   // We used up a whole contiguous sequence of free pages so
