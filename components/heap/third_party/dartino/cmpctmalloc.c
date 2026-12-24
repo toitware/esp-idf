@@ -837,6 +837,62 @@ static void cmpct_test_realloc(cmpct_heap_t *heap)
     ASSERT(post_churn_free_blocks == heap->free_blocks);
 }
 
+// Reallocations in a heap that has no space for a second allocation.
+static void cmpct_test_realloc_without_space(void)
+{
+    const int PAGES = 8;
+    // The heap structure takes the end of the first page.
+    char *area = aligned_alloc(PAGE_SIZE, (PAGES + 1) * PAGE_SIZE);
+    size_t structure = ROUND_UP(sizeof(cmpct_heap_t) + (PAGES + 1) * sizeof(Page), sizeof(header_t));
+    cmpct_heap_t *heap = cmpct_register_impl(area + PAGE_SIZE - structure, structure + PAGES * PAGE_SIZE);
+    ASSERT(heap->number_of_pages == PAGES);
+    size_t remaining = heap->remaining;
+    int tag_1, tag_2;
+
+    // An allocation that grows backwards gets the current tag.
+    cmpct_set_option(heap, MALLOC_OPTION_THREAD_TAG, &tag_1);
+    char *first = cmpct_malloc_impl(heap, 2 * PAGE_SIZE);
+    char *second = cmpct_malloc_impl(heap, 6 * PAGE_SIZE);
+    memset(second, 42, 6 * PAGE_SIZE);
+    cmpct_free_impl(heap, first);
+    cmpct_set_option(heap, MALLOC_OPTION_THREAD_TAG, &tag_2);
+    char *moved = cmpct_realloc_impl(heap, second, 7 * PAGE_SIZE);
+    ASSERT(moved == second - PAGE_SIZE);
+    ASSERT(heap->pages[page_number(heap, moved)].tag == &tag_2);
+    for (int i = 0; i < 6 * PAGE_SIZE; i++) ASSERT(moved[i] == 42);
+    cmpct_free_impl(heap, moved);
+    ASSERT(heap->remaining == remaining);
+
+    // Shrinking a small allocation always works, and frees the rest.
+    for (size_t old_size = 8; old_size < 3000; old_size += 88) {
+        for (size_t new_size = 1; new_size <= old_size; new_size += 13) {
+            char *p = cmpct_malloc_impl(heap, old_size);
+            memset(p, 42, old_size);
+            // Use up the rest of the heap.
+            void *rest[512];
+            int count = 0;
+            for (size_t size = PAGES * PAGE_SIZE; size != 0; size = size > 256 ? size / 2 : size - 8) {
+                void *q;
+                while ((q = cmpct_malloc_impl(heap, size)) != NULL) {
+                    ASSERT(count < 512);
+                    rest[count++] = q;
+                }
+            }
+            size_t full = heap->remaining;
+            char *shrunk = cmpct_realloc_impl(heap, p, new_size);
+            ASSERT(shrunk == p);
+            for (size_t i = 0; i < new_size; i++) ASSERT(shrunk[i] == 42);
+            ASSERT(cmpct_get_allocated_size_impl(heap, p) >= new_size);
+            ASSERT(cmpct_get_allocated_size_impl(heap, p) < new_size + 2 * sizeof(free_t));
+            ASSERT(heap->remaining >= full);
+            cmpct_free_impl(heap, shrunk);
+            while (count > 0) cmpct_free_impl(heap, rest[--count]);
+            ASSERT(heap->remaining == remaining);
+        }
+    }
+    free(area);
+}
+
 static void cmpct_test_get_back_newly_freed(cmpct_heap_t *heap)
 {
     size_t increment = 16;
@@ -1545,16 +1601,42 @@ IRAM_ATTR static void *realloc_page_allocation(cmpct_heap_t *heap, void *p, size
     if (result == NULL) return NULL;
     // On a successful realloc, set the accounting tag to the current value.
     void *tag = GET_THREAD_LOCAL_TAG;
-    heap->pages[page_number(heap, p)].tag = tag;
+    // The allocation may have grown backwards, so use its new first page.
+    heap->pages[page_number(heap, result)].tag = tag;
     return result;
+}
+
+/* Shrinks an allocation on the cmpct heap without moving it.  The end of the
+   allocation is freed if it is big enough to be a free area.
+   Takes the lock.  */
+IRAM_ATTR static void shrink_allocation(cmpct_heap_t *heap, void *p, size_t size)
+{
+    size = MAX(ROUND_UP(size, NATURAL_ALIGNMENT), sizeof(free_t) - sizeof(header_t));
+    header_t *header = (header_t *)p - 1;
+    size_t new_size = size + sizeof(header_t);
+    lock(heap);
+    size_t rest = get_size(header) - new_size;
+    // The size was rounded up, so the rest can be negative.
+    if ((ssize_t)rest >= (ssize_t)sizeof(free_t)) {
+        // Make the rest an allocation of its own, so that freeing it
+        // coalesces it with a free area on the right.
+        header_t *right = right_header(header);
+        header_t *rest_header = (header_t *)((char *)header + new_size);
+        set_size(header, new_size);
+        create_allocation_header(rest_header, rest, new_size, NULL);
+        fix_left_size(right, rest_header);
+        heap->allocated_blocks++;
+        cmpct_free_already_locked(heap, rest_header + 1);
+    }
+    unlock(heap);
 }
 
 /* This realloc implementation always first tries to create a new allocation
    and copy the data.  There are so few chances to defragment a malloc heap
    that we will try to move the data when we can.
 
-   If this fails we may just return the original area if the size is close
-   enough.
+   If this fails and the allocation doesn't get bigger we shrink the original
+   area in place.
 
    For large (page-based) failing reallocations we attempt a new allocation
    that overlaps with the old one.
@@ -1587,14 +1669,11 @@ IRAM_ATTR void *cmpct_realloc_impl(cmpct_heap_t *heap, void *p, size_t size)
         unlock(heap);
         return result;
     } else {
-        /* We know the old area was not page allocated, which puts an
-           upper bound on how large it could be.  Therefore it can't
-           overflow the calculation below.  */
-        if (size <= old_size && size + sizeof(free_t) > (old_size * 4) / 3) {
-            /* We are already in roughly the correct bucket, do nothing.
-               Since the old_size is often larger than the original requested
-               allocation we may hit this case even when growing the
-               allocation.  */
+        /* Since the old_size is often larger than the original requested
+           allocation we may hit this case even when growing the
+           allocation.  */
+        if (size <= old_size) {
+            shrink_allocation(heap, p, size);
             set_tag(p, GET_THREAD_LOCAL_TAG);
             return p;
         }
@@ -1935,6 +2014,9 @@ void assert_heap_is_empty(cmpct_heap_t *heap)
 
 int main(int argc, char *argv[])
 {
+    pthread_key_create(&tls_key, NULL);
+    cmpct_test_realloc_without_space();
+
     int TEST_HEAP_SIZE = 1500000;
     void *arena = malloc(TEST_HEAP_SIZE);
     cmpct_heap_t *heap = cmpct_register_impl(arena, TEST_HEAP_SIZE);
@@ -1955,7 +2037,6 @@ int main(int argc, char *argv[])
     cmpct_test_realloc(heap);
     cmpct_test_get_back_newly_freed(heap);
     cmpct_test_huge_allocations(heap);
-    pthread_key_create(&tls_key, NULL);
     cmpct_test_tagged_allocations(heap);
     for (int i = 0; i < 1000; i++) {
         cmpct_test_churn(heap);
