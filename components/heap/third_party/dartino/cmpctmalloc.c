@@ -311,6 +311,8 @@ typedef struct arena_struct {
 struct multi_heap_info {
     size_t size;
     size_t remaining;
+    // The free areas in the free lists. Runs of free pages are only counted when
+    // somebody asks for the info.
     size_t free_blocks;
     size_t allocated_blocks;
     // Includes the array of struct Pages after this struct and some rounding.
@@ -702,6 +704,41 @@ static void cmpct_test_huge_allocations(cmpct_heap_t *heap)
     }
 }
 
+// Counts the free areas in the free lists, and the runs of free pages, and
+// checks that the info has the same number.
+static size_t count_free_blocks(cmpct_heap_t *heap)
+{
+    size_t result = 0;
+    for (int i = 0; i < NUMBER_OF_BUCKETS; i++) {
+        for (free_t *area = heap->free_lists[i]; area != NULL; area = area->next) result++;
+    }
+    for (int i = 0; i < heap->number_of_pages; i++) {
+        if (heap->pages[i].status == PAGE_FREE && heap->pages[i + 1].status != PAGE_FREE) result++;
+    }
+    multi_heap_info_t info;
+    cmpct_get_info_impl(heap, &info);
+    ASSERT(info.free_blocks == result);
+    return result;
+}
+
+// Page allocations with an alignment of more than a page can leave free pages
+// before them.
+static void cmpct_test_aligned_pages(cmpct_heap_t *heap)
+{
+    size_t free_blocks = count_free_blocks(heap);
+    void *allocations[8];
+    for (int i = 0; i < 8; i++) {
+        allocations[i] = cmpct_aligned_alloc_impl(heap, PAGE_SIZE * (1 + i % 4), PAGE_SIZE * 4);
+        ASSERT(allocations[i]);
+        count_free_blocks(heap);
+    }
+    for (int i = 0; i < 8; i++) {
+        cmpct_free_impl(heap, allocations[i * 3 % 8]);
+        count_free_blocks(heap);
+    }
+    ASSERT(count_free_blocks(heap) == free_blocks);
+}
+
 static void cmpct_test_get_info(cmpct_heap_t *heap)
 {
     multi_heap_info_t info;
@@ -725,7 +762,7 @@ static void cmpct_test_get_info(cmpct_heap_t *heap)
 static void cmpct_test_realloc(cmpct_heap_t *heap)
 {
     size_t pre_churn_remaining = heap->remaining;
-    size_t pre_churn_free_blocks = heap->free_blocks;
+    size_t pre_churn_free_blocks = count_free_blocks(heap);
 
     for (unsigned i = 1; i < PAGE_SIZE * 4; i++) {
         uint8_t *p = cmpct_malloc_impl(heap, i);
@@ -740,7 +777,7 @@ static void cmpct_test_realloc(cmpct_heap_t *heap)
         cmpct_free_impl(heap, p2);
     }
     size_t post_churn_remaining = heap->remaining;
-    size_t post_churn_free_blocks = heap->free_blocks;
+    size_t post_churn_free_blocks = count_free_blocks(heap);
 
     ASSERT(pre_churn_remaining == post_churn_remaining);
     ASSERT(pre_churn_free_blocks == post_churn_free_blocks);
@@ -753,7 +790,7 @@ static void cmpct_test_realloc(cmpct_heap_t *heap)
     ASSERT(most_of_the_heap);
 
     size_t post_most_remaining = heap->remaining;
-    size_t post_most_free_blocks = heap->free_blocks;
+    size_t post_most_free_blocks = count_free_blocks(heap);
 
     /* The heap is so full we will exercise the in-place page realloc.  */
 
@@ -762,37 +799,37 @@ static void cmpct_test_realloc(cmpct_heap_t *heap)
     uint8_t *p = cmpct_malloc_impl(heap, PAGE_SIZE * 6);
     ASSERT(p);
     ASSERT(post_most_remaining - 6 * PAGE_SIZE == heap->remaining);
-    ASSERT(post_most_free_blocks == heap->free_blocks);
+    ASSERT(post_most_free_blocks == count_free_blocks(heap));
 
     /* No move when you realloc the same size.  */
     uint8_t *p_again = cmpct_realloc_impl(heap, p, PAGE_SIZE * 6);
     ASSERT(p_again == p);
     ASSERT(post_most_remaining - 6 * PAGE_SIZE == heap->remaining);
-    ASSERT(post_most_free_blocks == heap->free_blocks);
+    ASSERT(post_most_free_blocks == count_free_blocks(heap));
 
     /* No move when you realloc one more page.  */
     uint8_t *p7 = cmpct_realloc_impl(heap, p_again, PAGE_SIZE * 7);
     ASSERT(p7 == p);
     ASSERT(post_most_remaining - 7 * PAGE_SIZE == heap->remaining);
-    ASSERT(post_most_free_blocks == heap->free_blocks);
+    ASSERT(post_most_free_blocks == count_free_blocks(heap));
 
     /* No move when you realloc one more page, but now there are no more pages
        at the end so the number of free blocks is reduced.  */
     uint8_t *p8 = cmpct_realloc_impl(heap, p7, PAGE_SIZE * 8);
     ASSERT(p8 == p);
     ASSERT(post_most_remaining - 8 * PAGE_SIZE == heap->remaining);
-    ASSERT(post_most_free_blocks - 1 == heap->free_blocks);
+    ASSERT(post_most_free_blocks - 1 == count_free_blocks(heap));
 
     /* Shrink the allocation a little, creating a free page at the end.  */
     p7 = cmpct_realloc_impl(heap, p8, PAGE_SIZE * 7);
     ASSERT(p7 == p8);
     ASSERT(post_most_remaining - 7 * PAGE_SIZE == heap->remaining);
-    ASSERT(post_most_free_blocks == heap->free_blocks);
+    ASSERT(post_most_free_blocks == count_free_blocks(heap));
 
     /* Free the block allocations near the end.  */
     cmpct_free_impl(heap, p7);
     ASSERT(post_most_remaining == heap->remaining);
-    ASSERT(post_most_free_blocks == heap->free_blocks);
+    ASSERT(post_most_free_blocks == count_free_blocks(heap));
 
     /* Test overlapping realloc when there is space before the
        current allocation.  */
@@ -802,13 +839,13 @@ static void cmpct_test_realloc(cmpct_heap_t *heap)
     ASSERT(disappearer + PAGE_SIZE == p);
 
     ASSERT(post_most_remaining - 6 * PAGE_SIZE == heap->remaining);
-    ASSERT(post_most_free_blocks == heap->free_blocks);
+    ASSERT(post_most_free_blocks == count_free_blocks(heap));
 
     /* Make a hole.  */
     cmpct_free_impl(heap, disappearer);
 
     ASSERT(post_most_remaining - 5 * PAGE_SIZE == heap->remaining);
-    ASSERT(post_most_free_blocks + 1 == heap->free_blocks);
+    ASSERT(post_most_free_blocks + 1 == count_free_blocks(heap));
 
     /*  Grow realloc towards the end of the heap. */
     p7 = cmpct_realloc_impl(heap, p, PAGE_SIZE * 7);
@@ -817,24 +854,24 @@ static void cmpct_test_realloc(cmpct_heap_t *heap)
     /*  Now the space at the end was used up and the number of free blocks
         falls again.  */
     ASSERT(post_most_remaining - 7 * PAGE_SIZE == heap->remaining);
-    ASSERT(post_most_free_blocks == heap->free_blocks);
+    ASSERT(post_most_free_blocks == count_free_blocks(heap));
 
     /*  Forced to step backwards to realloc into the gap.  */
     p8 = cmpct_realloc_impl(heap, p, PAGE_SIZE * 8);
     ASSERT(p8 == p7 - PAGE_SIZE);
 
     ASSERT(post_most_remaining - 8 * PAGE_SIZE == heap->remaining);
-    ASSERT(post_most_free_blocks - 1 == heap->free_blocks);
+    ASSERT(post_most_free_blocks - 1 == count_free_blocks(heap));
 
     cmpct_free_impl(heap, p8);
 
     ASSERT(post_most_remaining  == heap->remaining);
-    ASSERT(post_most_free_blocks == heap->free_blocks);
+    ASSERT(post_most_free_blocks == count_free_blocks(heap));
 
     cmpct_free_impl(heap, most_of_the_heap);
 
     ASSERT(post_churn_remaining == heap->remaining);
-    ASSERT(post_churn_free_blocks == heap->free_blocks);
+    ASSERT(post_churn_free_blocks == count_free_blocks(heap));
 }
 
 static void cmpct_test_get_back_newly_freed(cmpct_heap_t *heap)
@@ -1249,7 +1286,7 @@ void cmpct_init(cmpct_heap_t *heap)
     heap->ignore_free = NULL;
     heap->size = heap->number_of_pages * PAGE_SIZE;
     heap->remaining = heap->size;
-    heap->free_blocks = 1;  // All the free pages make up one free block.
+    heap->free_blocks = 0;
     heap->allocated_blocks = 0;
     // Empty doubly linked list points to itself.
     heap->arenas.previous = &heap->arenas;
@@ -1480,15 +1517,6 @@ IRAM_ATTR static void *page_grow_allocation(cmpct_heap_t *heap, void *p, size_t 
     for (size_t j = new_page + 1; j < new_page + new_pages; j++) {
         heap->pages[j].status = PAGE_CONTINUED;
     }
-    /* Adjust the heap accounting for number of contiguous blocks.  */
-    if (new_page != old_page &&
-        (new_page == 0 || heap->pages[new_page - 1].status != PAGE_FREE)) {
-        heap->free_blocks--;
-    }
-    if (new_page + new_pages != old_page + old_pages &&
-        heap->pages[new_page + new_pages].status != PAGE_FREE) {
-        heap->free_blocks--;
-    }
     heap->remaining -= (new_pages - old_pages) << PAGE_SIZE_SHIFT;
     /* Move the data to the new location.  */
     size_t distance = (old_page - new_page) << PAGE_SIZE_SHIFT;
@@ -1527,9 +1555,6 @@ IRAM_ATTR static void *realloc_page_allocation_helper(cmpct_heap_t *heap, void *
         /* Shrinking a page allocation. */
         for (size_t i = page + new_pages; i < page + old_pages; i++) {
             heap->pages[i].status = PAGE_FREE;
-        }
-        if (heap->pages[page + old_pages].status != PAGE_FREE) {
-            heap->free_blocks++;
         }
         heap->remaining += (old_pages - new_pages) << PAGE_SIZE_SHIFT;
         return p;
@@ -1723,11 +1748,6 @@ IRAM_ATTR static void *page_alloc(cmpct_heap_t *heap, intptr_t pages, uintptr_t 
                 for (int i = 0; i < pages << PAGE_SIZE_SHIFT; i += sizeof(int)) {
                     ((int *)(result))[i >> 2] = 0;
                 }
-                if (heap->pages[i + pages].status != PAGE_FREE) {
-                  // We used up a whole contiguous sequence of free pages so
-                  // this reduced the number of free blocks.
-                  heap->free_blocks--;
-                }
                 // If the pages are being allocated for an arena for small
                 // allocations then most of this reduction in heap->remaining
                 // will be re-added in create_free_area.
@@ -1787,7 +1807,6 @@ IRAM_ATTR static void page_iterate(cmpct_heap_t *heap, void *user_data, void *ta
 IRAM_ATTR static void page_free(cmpct_heap_t *heap, void *address, int page_count_unused, bool for_malloc)
 {
     size_t page = page_number(heap, address);
-    bool previous_is_free = page != 0 && heap->pages[page - 1].status == PAGE_FREE;
     int expected_status = for_malloc ? PAGE_IN_USE_FOR_MALLOCS : PAGE_IN_USE;
     if (page >= heap->number_of_pages || heap->pages[page].status != expected_status) {
         FATAL("Invalid free");
@@ -1798,12 +1817,6 @@ IRAM_ATTR static void page_free(cmpct_heap_t *heap, void *address, int page_coun
         pages_freed = j + 1 - page;
     }
     heap->remaining += pages_freed * PAGE_SIZE;
-    bool next_is_free = heap->pages[page + pages_freed].status == PAGE_FREE;
-    if (!previous_is_free && !next_is_free) {
-      heap->free_blocks++;
-    } else if (previous_is_free && next_is_free) {
-      heap->free_blocks--;
-    }
     heap->pages[page].status = PAGE_FREE;
 }
 
@@ -1942,7 +1955,7 @@ int main(int argc, char *argv[])
     bool start_aligned = (size_t)arena == ROUND_DOWN((size_t)arena, PAGE_SIZE);
     // One free area for all the aligned pages and one each for the ends
     // that were used for arena allocation.
-    int heap_free_blocks = heap->free_blocks;
+    int heap_free_blocks = count_free_blocks(heap);
     ASSERT(heap_free_blocks == start_aligned ? 2 : 3);
     ssize_t heap_size = heap->size;
     ssize_t heap_remaining = heap->remaining;
@@ -1951,6 +1964,7 @@ int main(int argc, char *argv[])
     ASSERT(heap_remaining >= heap->size * 0.98);
     ASSERT(heap_remaining <= heap->size);
     assert_heap_is_empty(heap);
+    cmpct_test_aligned_pages(heap);
     cmpct_test_get_info(heap);
     cmpct_test_realloc(heap);
     cmpct_test_get_back_newly_freed(heap);
@@ -1960,7 +1974,7 @@ int main(int argc, char *argv[])
     for (int i = 0; i < 1000; i++) {
         cmpct_test_churn(heap);
     }
-    ASSERT(heap->free_blocks == heap_free_blocks);
+    ASSERT(count_free_blocks(heap) == heap_free_blocks);
     ASSERT(heap->size == heap_size);
     ASSERT(heap->remaining == heap_remaining);
     assert_heap_is_empty(heap);
@@ -1977,8 +1991,8 @@ int main(int argc, char *argv[])
             continue;
         }
         assert_heap_is_empty(small_heap);
-        int free_blocks = small_heap->free_blocks;
-        ASSERT(1 <= free_blocks && free_blocks <= 3);
+        int free_blocks = count_free_blocks(small_heap);
+        ASSERT(0 <= free_blocks && free_blocks <= 3);
         ssize_t small_heap_size = small_heap->size;
         ssize_t small_heap_remaining = small_heap->remaining;
         ASSERT(small_heap_size >= size - 125 * (int)sizeof(size_t));
@@ -2009,7 +2023,7 @@ int main(int argc, char *argv[])
         // sure of any allocations.
         uintptr_t minimum_arena = arena_overhead + 4 * sizeof(header_t);
         ASSERT(ROUND_DOWN(size, (int)sizeof(header_t)) <= sizeof(cmpct_heap_t) + minimum_arena * 2 || first_success != -1);
-        ASSERT(free_blocks == small_heap->free_blocks);
+        ASSERT(free_blocks == count_free_blocks(small_heap));
         // At this point all arenas should be empty, which means they are
         // destroyed and their overhead becomes part of the heap size again, so
         // it should match the initial size.
