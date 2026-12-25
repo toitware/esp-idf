@@ -1023,6 +1023,15 @@ esp_err_t Page::setVersion(uint8_t ver)
 
 esp_err_t Page::erase()
 {
+    if (mState == PageState::FREEING) {
+        // The items were moved to another page. If the power fails during the erase, then
+        // parts of this page can be erased although the header is still valid. Such a page
+        // must not replace the copy.
+        auto err = alterPageState(PageState::CORRUPT);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
     auto rc = mPartition->erase_range(mBaseAddress, SEC_SIZE);
     if (rc != ESP_OK) {
         mState = PageState::INVALID;
