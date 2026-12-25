@@ -695,7 +695,7 @@ esp_err_t Page::mLoadEntryTable()
         }
 
         // check that last item is not duplicate
-        if (lastItemIndex != INVALID_ENTRY) {
+        if (lastItemIndex != INVALID_ENTRY && item.datatype != ItemType::BLOB_DATA) {
             size_t findItemIndex = 0;
             Item dupItem;
             if (findItem(item.nsIndex, item.datatype, item.key, findItemIndex, dupItem) == ESP_OK) {
@@ -1023,6 +1023,19 @@ esp_err_t Page::setVersion(uint8_t ver)
 
 esp_err_t Page::erase()
 {
+    if (mState == PageState::FREEING) {
+        // The items were moved to another page. If the power fails during the erase, then
+        // parts of this page can be erased although the header is still valid. Such a page
+        // must not replace the copy. Clear the whole state and not just the bit of
+        // PageState::CORRUPT: the erase could set that bit again before the other ones.
+        const uint32_t cleared = 0;
+        auto err = mPartition->write_raw(mBaseAddress, &cleared, sizeof(cleared));
+        if (err != ESP_OK) {
+            mState = PageState::INVALID;
+            return err;
+        }
+        mState = PageState::CORRUPT;
+    }
     auto rc = mPartition->erase_range(mBaseAddress, SEC_SIZE);
     if (rc != ESP_OK) {
         mState = PageState::INVALID;
