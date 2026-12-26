@@ -562,6 +562,67 @@ TEST_CASE("rmt transaction after an aborted one", "[rmt]")
     TEST_ESP_OK(rmt_del_encoder(copy_encoder));
 }
 
+typedef struct {
+    rmt_channel_handle_t tx_channel;
+    rmt_encoder_handle_t encoder;
+    TaskHandle_t main_task;
+} test_abort_long_trans_context_t;
+
+static void test_abort_long_trans_task(void *args)
+{
+    test_abort_long_trans_context_t *ctx = (test_abort_long_trans_context_t *)args;
+    static rmt_symbol_word_t symbols[SOC_RMT_MEM_WORDS_PER_CHANNEL * 4];
+    for (int i = 0; i < SOC_RMT_MEM_WORDS_PER_CHANNEL * 4; i++) {
+        symbols[i] = (rmt_symbol_word_t) {
+            .level0 = 1,
+            .duration0 = 5,
+            .level1 = 0,
+            .duration1 = 5,
+        };
+    }
+    rmt_transmit_config_t transmit_config = {
+        .loop_count = 0,
+    };
+    for (int i = 0; i < 5000; i++) {
+        TEST_ESP_OK(rmt_enable(ctx->tx_channel));
+        TEST_ESP_OK(rmt_transmit(ctx->tx_channel, ctx->encoder, symbols, sizeof(symbols), &transmit_config));
+        // stop at different places of the transmission, also while the ISR encodes the last symbols
+        esp_rom_delay_us(i % 250);
+        TEST_ESP_OK(rmt_disable(ctx->tx_channel));
+    }
+    xTaskNotifyGive(ctx->main_task);
+    vTaskDelete(NULL);
+}
+
+TEST_CASE("rmt abort long transactions from each core", "[rmt]")
+{
+    rmt_tx_channel_config_t tx_channel_cfg = {
+        .clk_src = RMT_CLK_SRC_DEFAULT,
+        .resolution_hz = 10000000, // 10MHz, 1 tick = 0.1us, 1 symbol = 1us
+        .mem_block_symbols = SOC_RMT_MEM_WORDS_PER_CHANNEL,
+        .gpio_num = TEST_RMT_GPIO_NUM_B,
+        .trans_queue_depth = 1,
+    };
+    test_abort_long_trans_context_t ctx = {
+        .main_task = xTaskGetCurrentTaskHandle(),
+    };
+    // the interrupt belongs to the core that creates the channel
+    TEST_ESP_OK(rmt_new_tx_channel(&tx_channel_cfg, &ctx.tx_channel));
+    rmt_copy_encoder_config_t copy_encoder_config = {};
+    TEST_ESP_OK(rmt_new_copy_encoder(&copy_encoder_config, &ctx.encoder));
+
+    for (int core = 0; core < portNUM_PROCESSORS; core++) {
+        printf("abort transmissions from core %d\r\n", core);
+        TEST_ASSERT_EQUAL(pdPASS, xTaskCreatePinnedToCore(test_abort_long_trans_task, "abort", 4096, &ctx, 5, NULL, core));
+        TEST_ASSERT_NOT_EQUAL(0, ulTaskNotifyTake(pdFALSE, pdMS_TO_TICKS(20000)));
+    }
+
+    // let the idle task delete the other ones
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ESP_OK(rmt_del_channel(ctx.tx_channel));
+    TEST_ESP_OK(rmt_del_encoder(ctx.encoder));
+}
+
 TEST_CASE("rmt tx nec with carrier", "[rmt]")
 {
     test_rmt_tx_nec_carrier(SOC_RMT_MEM_WORDS_PER_CHANNEL, false);
