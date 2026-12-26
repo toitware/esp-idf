@@ -255,6 +255,19 @@ static inline void rmt_ll_tx_start(rmt_dev_t *dev, uint32_t channel)
 }
 
 /**
+ * @brief Check if the state machine of a channel is idle
+ *
+ * @param dev Peripheral instance address
+ * @param channel RMT channel number
+ * @return True if the channel doesn't transmit
+ */
+static inline bool rmt_ll_tx_is_idle(rmt_dev_t *dev, uint32_t channel)
+{
+    // RMT_STATE_CHn, see soc/rmt_reg.h
+    return ((dev->status_ch[channel] >> 24) & 0x7) == 0;
+}
+
+/**
  * @brief Set memory block number for TX channel
  *
  * @param dev Peripheral instance address

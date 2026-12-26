@@ -683,7 +683,6 @@ static void rmt_tx_do_transaction(rmt_tx_channel_t *tx_chan, rmt_tx_trans_desc_t
 
     // update current transaction
     tx_chan->cur_trans = t;
-    atomic_store(&tx_chan->hw_done, false);
 
     // reset RMT encoder before starting a new transaction
     rmt_encoder_reset(t->encoder);
@@ -836,14 +835,28 @@ static esp_err_t rmt_tx_disable(rmt_channel_handle_t channel)
 
         portENTER_CRITICAL(&group->spinlock);
         rmt_ll_enable_interrupt(hal->regs, RMT_LL_EVENT_TX_MASK(channel_id), false);
+        portEXIT_CRITICAL(&group->spinlock);
+
+        // The ISR might still be running on the other core. It uses the current transaction, and writes to the RMT memory.
+        while (atomic_load(&tx_chan->isr_running)) {}
+
 #if !RMT_LL_SUPPORT(ASYNC_STOP)
-        // we do a trick to stop the undergoing transmission
-        // stop interrupt, insert EOF marker to the RMT memory, polling the trans_done event
-        memset(channel->hw_mem_base, 0, channel->mem_block_num * SOC_RMT_MEM_WORDS_PER_CHANNEL * sizeof(rmt_symbol_word_t));
-        // The transmission may have just finished by itself. In that case the ISR may have cleared the event already.
-        while (!(rmt_ll_tx_get_interrupt_status_raw(hal->regs, channel_id) & RMT_LL_EVENT_TX_DONE(channel_id)) &&
-                !atomic_load(&tx_chan->hw_done)) {}
+        // We do a trick to stop the undergoing transmission: fill the RMT memory with EOF markers, so that it ends after the current symbol, and
+        // wait until the channel is idle. The trans_done event doesn't help: a loop transmission sets its raw status after each round, and the
+        // ISR might already have cleared it. If we returned too early, then the late event would end the next transmission.
+        // This can take as long as a symbol, so the interrupts must stay enabled.
+        volatile rmt_symbol_word_t *mem = channel->hw_mem_base;
+        for (size_t i = 0; i < channel->mem_block_num * SOC_RMT_MEM_WORDS_PER_CHANNEL; i++) {
+            mem[i].val = 0;
+        }
+        do {
+            while (!rmt_ll_tx_is_idle(hal->regs, channel_id)) {}
+            // The state machine can be idle for a moment and then continue for up to one tick of the channel.
+            esp_rom_delay_us(5 + 1000000 / channel->resolution_hz);
+        } while (!rmt_ll_tx_is_idle(hal->regs, channel_id));
 #endif
+
+        portENTER_CRITICAL(&group->spinlock);
         rmt_ll_clear_interrupt_status(hal->regs, RMT_LL_EVENT_TX_MASK(channel_id));
         portEXIT_CRITICAL(&group->spinlock);
     }
@@ -1077,11 +1090,10 @@ static void rmt_tx_default_isr(void *args)
     uint32_t channel_id = channel->channel_id;
     bool need_yield = false;
 
+    // must be set before the status is read, see `rmt_tx_disable()`
+    atomic_store(&tx_chan->isr_running, true);
+
     uint32_t status = rmt_ll_tx_get_interrupt_status(hal->regs, channel_id);
-    if (status & RMT_LL_EVENT_TX_DONE(channel_id)) {
-        // must be set before the event is cleared, see `rmt_tx_disable()`
-        atomic_store(&tx_chan->hw_done, true);
-    }
     rmt_ll_clear_interrupt_status(hal->regs, status);
 
     // Tx threshold interrupt
@@ -1106,6 +1118,8 @@ static void rmt_tx_default_isr(void *args)
         }
     }
 #endif // SOC_RMT_SUPPORT_TX_LOOP_COUNT
+
+    atomic_store(&tx_chan->isr_running, false);
 
     if (need_yield) {
         portYIELD_FROM_ISR();
