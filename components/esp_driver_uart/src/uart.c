@@ -32,6 +32,8 @@
 #include "esp_clk_tree.h"
 #include "sdkconfig.h"
 #include "esp_rom_gpio.h"
+#include "esp_rom_sys.h"
+#include "soc/soc.h"
 #if (SOC_UART_LP_NUM >= 1)
 #include "driver/rtc_io.h"
 #include "hal/rtc_io_ll.h"
@@ -1997,6 +1999,31 @@ err:
     return ret;
 }
 
+#if CONFIG_IDF_TARGET_ESP32
+/*
+ * The TX FIFOs of UART1 and UART2 can't be reset on the ESP32 (see `uart_ll_txfifo_rst`). A reset of the peripheral while
+ * there are still bytes in the FIFO leaves its read and write positions different, and everything that is sent afterwards
+ * is wrong, until the chip restarts. So let the hardware send the remaining bytes. The pins must already be released.
+ */
+static void uart_drain_txfifo(uart_port_t uart_num)
+{
+    uart_hal_context_t *hal = &(uart_context[uart_num].hal);
+    UART_ENTER_CRITICAL(&(uart_context[uart_num].spinlock));
+    // Nothing may hold the transmitter back.
+    uart_hal_set_sw_flow_ctrl(hal, NULL, false);
+    uart_hal_set_hw_flow_ctrl(hal, UART_HW_FLOWCTRL_DISABLE, 0);
+    uart_hal_set_mode(hal, UART_MODE_UART);
+    // As fast as possible: a full FIFO takes less than 0.3 ms.
+    uart_hal_set_sclk(hal, UART_SCLK_APB);
+    uart_hal_set_baudrate(hal, UART_BITRATE_MAX, APB_CLK_FREQ);
+    UART_EXIT_CRITICAL(&(uart_context[uart_num].spinlock));
+    // The limit is only a precaution.
+    for (int i = 0; i < 2000 && !uart_hal_is_tx_idle(hal); i++) {
+        esp_rom_delay_us(1);
+    }
+}
+#endif
+
 //Make sure no other tasks are still using UART before you call this function
 esp_err_t uart_driver_delete(uart_port_t uart_num)
 {
@@ -2012,6 +2039,11 @@ esp_err_t uart_driver_delete(uart_port_t uart_num)
     uart_disable_rx_intr(uart_num);
     uart_disable_tx_intr(uart_num);
     uart_pattern_link_free(uart_num);
+#if CONFIG_IDF_TARGET_ESP32
+    if (uart_num != CONFIG_ESP_CONSOLE_UART_NUM) {
+        uart_drain_txfifo(uart_num);
+    }
+#endif
     uart_free_driver_obj(p_uart_obj[uart_num]);
     p_uart_obj[uart_num] = NULL;
 
