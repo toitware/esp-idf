@@ -856,12 +856,26 @@ static esp_err_t rmt_tx_disable(rmt_channel_handle_t channel)
 
         portENTER_CRITICAL(&group->spinlock);
         rmt_ll_enable_interrupt(hal->regs, RMT_LL_EVENT_TX_MASK(channel_id), false);
+        portEXIT_CRITICAL(&group->spinlock);
+
 #if !SOC_RMT_SUPPORT_ASYNC_STOP
         // we do a trick to stop the undergoing transmission
-        // stop interrupt, insert EOF marker to the RMT memory, polling the trans_done event
-        channel->hw_mem_base[0].val = 0;
-        while (!(rmt_ll_tx_get_interrupt_status_raw(hal->regs, channel_id) & RMT_LL_EVENT_TX_DONE(channel_id))) {}
+        // stop interrupt, fill the RMT memory with EOF markers, so that it ends after the current symbol, and wait until the channel is idle.
+        // We can't wait for the trans_done event: a loop transmission sets its raw status after each round, so it can be old. The transmission would
+        // then end later, in the middle of the next one. The interrupt handler might also have cleared the status just before.
+        // This can take as long as a symbol, so the interrupts must stay enabled.
+        volatile rmt_symbol_word_t *mem = channel->hw_mem_base;
+        for (size_t i = 0; i < channel->mem_block_num * SOC_RMT_MEM_WORDS_PER_CHANNEL; i++) {
+            mem[i].val = 0;
+        }
+        do {
+            while (!rmt_ll_tx_is_idle(hal->regs, channel_id)) {}
+            // The state machine can be idle for a moment and then continue for up to one tick of the channel (3.2us at most).
+            esp_rom_delay_us(5);
+        } while (!rmt_ll_tx_is_idle(hal->regs, channel_id));
 #endif
+
+        portENTER_CRITICAL(&group->spinlock);
         rmt_ll_clear_interrupt_status(hal->regs, RMT_LL_EVENT_TX_MASK(channel_id));
         portEXIT_CRITICAL(&group->spinlock);
     }

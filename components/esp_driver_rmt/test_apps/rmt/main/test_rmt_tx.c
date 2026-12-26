@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 #include "sdkconfig.h"
@@ -11,6 +12,7 @@
 #include "unity.h"
 #include "driver/rmt_tx.h"
 #include "driver/gpio.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "soc/soc_caps.h"
 #include "test_util_rmt_encoders.h"
@@ -496,6 +498,68 @@ static void test_rmt_tx_nec_carrier(size_t mem_block_symbols, bool with_dma)
     printf("remove tx channel and nec encoder\r\n");
     TEST_ESP_OK(rmt_del_channel(tx_channel));
     TEST_ESP_OK(rmt_del_encoder(nec_encoder));
+}
+
+TEST_CASE("rmt transaction after an aborted one", "[rmt]")
+{
+    rmt_tx_channel_config_t tx_channel_cfg = {
+        .clk_src = RMT_CLK_SRC_DEFAULT,
+        .resolution_hz = 1000000, // 1MHz, 1 tick = 1us
+        .mem_block_symbols = SOC_RMT_MEM_WORDS_PER_CHANNEL,
+        .gpio_num = TEST_RMT_GPIO_NUM_B,
+        .trans_queue_depth = 5,
+    };
+    rmt_channel_handle_t tx_channel = NULL;
+    TEST_ESP_OK(rmt_new_tx_channel(&tx_channel_cfg, &tx_channel));
+    rmt_encoder_t *copy_encoder = NULL;
+    rmt_copy_encoder_config_t copy_encoder_config = {};
+    TEST_ESP_OK(rmt_new_copy_encoder(&copy_encoder_config, &copy_encoder));
+
+    static rmt_symbol_word_t symbols[SOC_RMT_MEM_WORDS_PER_CHANNEL - 2];
+    const int loop_counts[] = {-1, 0};
+    const uint32_t durations[] = {50, 1000, 30000};
+    for (int l = 0; l < 2; l++) {
+        for (int d = 0; d < 3; d++) {
+            // the longest transmission takes almost 4 seconds
+            for (int i = 0; i < SOC_RMT_MEM_WORDS_PER_CHANNEL - 2; i++) {
+                symbols[i] = (rmt_symbol_word_t) {
+                    .level0 = 1,
+                    .duration0 = durations[d],
+                    .level1 = 0,
+                    .duration1 = durations[d],
+                };
+            }
+            printf("abort a transmission, loop_count=%d, duration=%"PRIu32"us\r\n", loop_counts[l], durations[d]);
+            for (int i = 0; i < 10; i++) {
+                rmt_transmit_config_t transmit_config = {
+                    .loop_count = loop_counts[l],
+                };
+                TEST_ESP_OK(rmt_enable(tx_channel));
+                TEST_ESP_OK(rmt_transmit(tx_channel, copy_encoder, symbols, sizeof(symbols), &transmit_config));
+                esp_rom_delay_us(200 + 100 * i);
+                TEST_ESP_OK(rmt_disable(tx_channel));
+                TEST_ESP_OK(rmt_tx_wait_all_done(tx_channel, 0));
+
+                // the end of the aborted transmission must not end this one
+                rmt_symbol_word_t symbol = {
+                    .level0 = 1,
+                    .duration0 = 1000,
+                    .level1 = 0,
+                    .duration1 = 1000,
+                };
+                transmit_config.loop_count = 0;
+                TEST_ESP_OK(rmt_enable(tx_channel));
+                int64_t start = esp_timer_get_time();
+                TEST_ESP_OK(rmt_transmit(tx_channel, copy_encoder, &symbol, sizeof(symbol), &transmit_config));
+                TEST_ESP_OK(rmt_tx_wait_all_done(tx_channel, 1000));
+                TEST_ASSERT_GREATER_OR_EQUAL(1900, (int)(esp_timer_get_time() - start));
+                TEST_ESP_OK(rmt_disable(tx_channel));
+            }
+        }
+    }
+
+    TEST_ESP_OK(rmt_del_channel(tx_channel));
+    TEST_ESP_OK(rmt_del_encoder(copy_encoder));
 }
 
 TEST_CASE("rmt tx nec with carrier", "[rmt]")
