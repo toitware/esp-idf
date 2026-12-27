@@ -1023,6 +1023,57 @@ static inline void spi_ll_slave_reset(spi_dev_t *hw)
 }
 
 /**
+ * Receive one word as a master, by DMA and without using any pin.
+ *
+ * Waits until the DMA has finished, which takes about 4 us at 160 MHz. The
+ * registers of the slave are restored afterwards.
+ *
+ * @param hw   Beginning address of the peripheral registers.
+ * @param desc Descriptor for (at least) one word.
+ */
+static inline void spi_ll_slave_receive_dummy_word(spi_dev_t *hw, lldesc_t *desc)
+{
+    const uint32_t slave = hw->slave.val;
+    const uint32_t pin = hw->pin.val;
+    const uint32_t user = hw->user.val;
+    const uint32_t user1 = hw->user1.val;
+    const uint32_t ctrl2 = hw->ctrl2.val;
+    const uint32_t clock = hw->clock.val;
+    const uint32_t miso_dlen = hw->miso_dlen.val;
+
+    // Before anything else: otherwise the DMA may still write an incomplete last word to the buffer of the slave.
+    hw->dma_conf.in_rst = 1;
+    hw->dma_conf.in_rst = 0;
+    spi_ll_dma_rx_fifo_reset(hw);
+    // The outputs must be disabled before the host becomes a master.
+    hw->pin.val = SPI_CK_DIS | SPI_CS2_DIS | SPI_CS1_DIS | SPI_CS0_DIS;
+    hw->user.val = SPI_USR_MISO;
+    hw->user1.val = 0;
+    hw->ctrl2.val = 0;
+    hw->clock.val = SPI_CLK_EQU_SYSCLK;
+    hw->miso_dlen.val = 32 - 1;
+    hw->slave.val = 0;
+    hw->slave.sync_reset = 1;
+    hw->slave.sync_reset = 0;
+
+    hw->dma_int_clr.val = SPI_IN_SUC_EOF_INT_CLR;
+    hw->dma_in_link.addr = (int) desc & 0xFFFFF;
+    hw->dma_in_link.start = 1;
+    hw->cmd.usr = 1;
+    while (hw->cmd.usr) {}
+    // The number of attempts is only a precaution.
+    for (int i = 0; i < 1000 && !hw->dma_int_raw.in_suc_eof; i++) {}
+
+    hw->slave.val = slave & ~SPI_SYNC_RESET;
+    hw->miso_dlen.val = miso_dlen;
+    hw->clock.val = clock;
+    hw->ctrl2.val = ctrl2;
+    hw->user1.val = user1;
+    hw->user.val = user;
+    hw->pin.val = pin;
+}
+
+/**
  * Get the received bit length of the slave.
  *
  * @param hw Beginning address of the peripheral registers.

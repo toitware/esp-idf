@@ -18,10 +18,13 @@
 #include "driver/spi_master.h"
 #include "driver/spi_slave.h"
 #include "driver/gpio.h"
+#include "soc/gpio_sig_map.h"
+#include "soc/spi_periph.h"
 #include "esp_private/cache_utils.h"
 #include "esp_private/spi_slave_internal.h"
 #include "esp_log.h"
 #include "esp_rom_gpio.h"
+#include "esp_rom_sys.h"
 
 #if (TEST_SPI_PERIPH_NUM >= 2)
 //These will only be enabled on chips with 2 or more SPI peripherals
@@ -387,6 +390,222 @@ TEST_CASE("SPI slave abort retires transaction and permits reuse", "[spi]")
 }
 
 #if CONFIG_IDF_TARGET_ESP32
+TEST_CASE("SPI slave DMA flush only depends on the descriptors of the transfer", "[spi]")
+{
+    // The descriptors of the driver are an array without an end mark. Whatever is behind the
+    // descriptors of the transfer must not matter.
+    spi_dma_desc_t desc[3];
+    uint32_t buffer[2];
+    spi_slave_hal_context_t hal = {
+        .dmadesc_rx = desc,
+        .dmadesc_n = 2,
+        .use_dma = 1,
+        .rx_buffer = buffer,
+    };
+    for (int behind_owner = 0; behind_owner < 2; behind_owner++) {
+        for (int count = 1; count <= 2; count++) {
+            memset(desc, 0, sizeof(desc));
+            for (int i = 0; i < count - 1; i++) {
+                desc[i].next = &desc[i + 1];
+            }
+            for (int i = count; i < 3; i++) {
+                desc[i].dw0.owner = behind_owner;
+                desc[i].dw0.suc_eof = !behind_owner;
+            }
+            // All descriptors are full, and the end of the transfer is still pending.
+            TEST_ASSERT_TRUE(spi_slave_hal_dma_need_flush(&hal));
+            // The DMA has reached the end.
+            desc[count - 1].dw0.suc_eof = 1;
+            TEST_ASSERT_FALSE(spi_slave_hal_dma_need_flush(&hal));
+            // The DMA still owns the last descriptor.
+            desc[count - 1].dw0.owner = 1;
+            TEST_ASSERT_TRUE(spi_slave_hal_dma_need_flush(&hal));
+        }
+    }
+}
+
+typedef struct {
+    int mosi;
+    int clk;
+    int cs;
+} test_slave_pins_t;
+
+static void test_dma_slave_initialize(spi_host_device_t host, const test_slave_pins_t *pins)
+{
+    spi_bus_config_t bus_config = {
+        .mosi_io_num = pins->mosi,
+        .miso_io_num = -1,
+        .sclk_io_num = pins->clk,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+        .flags = SPICOMMON_BUSFLAG_GPIO_PINS,
+    };
+    spi_slave_interface_config_t slave_config = {
+        .mode = 0,
+        .spics_io_num = pins->cs,
+        .queue_size = 1,
+        .post_setup_cb = slave_armed_callback,
+    };
+    TEST_ESP_OK(spi_slave_initialize(host, &bus_config, &slave_config, SPI_DMA_CH_AUTO));
+
+    // The test is the master, and drives the pins of the slave as GPIOs.
+    const int outputs[] = {pins->mosi, pins->clk, pins->cs};
+    for (int i = 0; i < 3; i++) {
+        gpio_set_level(outputs[i], outputs[i] == pins->cs);
+        gpio_set_direction(outputs[i], GPIO_MODE_INPUT_OUTPUT);
+        esp_rom_gpio_connect_out_signal(outputs[i], SIG_GPIO_OUT_IDX, false, false);
+    }
+}
+
+static void test_dma_slave_queue(spi_host_device_t host, spi_slave_transaction_t *transaction)
+{
+    memset(transaction->rx_buffer, 0xa5, transaction->length / 8);
+    TEST_ESP_OK(spi_slave_queue_trans(host, transaction, portMAX_DELAY));
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(s_slave_armed, pdMS_TO_TICKS(1000)));
+}
+
+static void test_send_bits(const test_slave_pins_t *pins, const uint8_t *data, int bits)
+{
+    gpio_set_level(pins->cs, 0);
+    esp_rom_delay_us(2);
+    for (int i = 0; i < bits; i++) {
+        gpio_set_level(pins->mosi, (data[i / 8] >> (7 - i % 8)) & 1);
+        gpio_set_level(pins->clk, 1);
+        gpio_set_level(pins->clk, 0);
+    }
+    esp_rom_delay_us(2);
+    gpio_set_level(pins->cs, 1);
+}
+
+TEST_CASE("SPI slave with DMA doesn't wait for another slave that is waiting", "[spi]")
+{
+    const test_slave_pins_t pins = {.mosi = PIN_NUM_MOSI, .clk = PIN_NUM_CLK, .cs = PIN_NUM_CS};
+    const test_slave_pins_t waiting_pins = {.mosi = 25, .clk = 26, .cs = 4};
+    WORD_ALIGNED_ATTR uint8_t rx_data[16];
+    WORD_ALIGNED_ATTR uint8_t waiting_rx_data[16];
+    uint8_t tx_data[16];
+    spi_slave_transaction_t transaction = {.length = 16 * 8, .rx_buffer = rx_data};
+    spi_slave_transaction_t waiting_transaction = {.length = 16 * 8, .rx_buffer = waiting_rx_data};
+    spi_slave_transaction_t *completed;
+    s_slave_armed = xSemaphoreCreateBinary();
+    TEST_ASSERT_NOT_NULL(s_slave_armed);
+    test_dma_slave_initialize(TEST_SLAVE_HOST, &pins);
+    test_dma_slave_initialize(TEST_SPI_HOST, &waiting_pins);
+
+    test_dma_slave_queue(TEST_SPI_HOST, &waiting_transaction);
+    // Full, short, and aborted transactions all leave something in the DMA.
+    const int bits[] = {128, 64, 40, 0};
+    for (int n = 0; n < 200; n++) {
+        for (int i = 0; i < sizeof(tx_data); i++) {
+            tx_data[i] = n * 31 + i * 7 + 1;
+        }
+        test_dma_slave_queue(TEST_SLAVE_HOST, &transaction);
+        int sent = bits[n % 4];
+        if (sent != 0) {
+            test_send_bits(&pins, tx_data, sent);
+        } else {
+            TEST_ESP_OK(spi_slave_abort_transaction(TEST_SLAVE_HOST, &transaction));
+        }
+        TEST_ESP_OK(spi_slave_get_trans_result(TEST_SLAVE_HOST, &completed, pdMS_TO_TICKS(1000)));
+        TEST_ASSERT_EQUAL(sent, transaction.trans_len);
+        // The DMA only writes complete words, and the rest of the buffer isn't touched.
+        size_t complete_bytes = sent / 32 * 4;
+        if (complete_bytes != 0) {
+            TEST_ASSERT_EQUAL_HEX8_ARRAY(tx_data, rx_data, complete_bytes);
+        }
+        for (size_t i = complete_bytes; i < sizeof(rx_data); i++) {
+            TEST_ASSERT_EQUAL_HEX8(0xa5, rx_data[i]);
+        }
+    }
+
+    // The slave that was waiting all the time still receives its data.
+    test_send_bits(&waiting_pins, tx_data, 128);
+    TEST_ESP_OK(spi_slave_get_trans_result(TEST_SPI_HOST, &completed, pdMS_TO_TICKS(1000)));
+    TEST_ASSERT_EQUAL(128, waiting_transaction.trans_len);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(tx_data, waiting_rx_data, sizeof(tx_data));
+
+    TEST_ESP_OK(spi_slave_free(TEST_SLAVE_HOST));
+    TEST_ESP_OK(spi_slave_free(TEST_SPI_HOST));
+    vSemaphoreDelete(s_slave_armed);
+    s_slave_armed = NULL;
+}
+
+static volatile bool s_stop_aborting;
+
+static void abort_task(void *arg)
+{
+    static WORD_ALIGNED_ATTR uint8_t rx_data[16];
+    spi_slave_transaction_t transaction = {.length = sizeof(rx_data) * 8, .rx_buffer = rx_data};
+    spi_slave_transaction_t *completed;
+    while (!s_stop_aborting) {
+        test_dma_slave_queue(TEST_SLAVE_HOST, &transaction);
+        TEST_ESP_OK(spi_slave_abort_transaction(TEST_SLAVE_HOST, &transaction));
+        TEST_ESP_OK(spi_slave_get_trans_result(TEST_SLAVE_HOST, &completed, pdMS_TO_TICKS(1000)));
+    }
+    xSemaphoreGive((SemaphoreHandle_t)arg);
+    vTaskDelete(NULL);
+}
+
+TEST_CASE("SPI slave with DMA doesn't disturb a master with DMA", "[spi]")
+{
+    const test_slave_pins_t pins = {.mosi = 25, .clk = 26, .cs = 4};
+    const size_t size = 4000;
+    uint8_t *tx_data = heap_caps_malloc(size, MALLOC_CAP_DMA);
+    uint8_t *rx_data = heap_caps_malloc(size, MALLOC_CAP_DMA);
+    TEST_ASSERT_NOT_NULL(tx_data);
+    TEST_ASSERT_NOT_NULL(rx_data);
+    s_slave_armed = xSemaphoreCreateBinary();
+    TEST_ASSERT_NOT_NULL(s_slave_armed);
+    SemaphoreHandle_t stopped = xSemaphoreCreateBinary();
+    TEST_ASSERT_NOT_NULL(stopped);
+
+    // The master receives what it sends.
+    spi_bus_config_t bus_config = {
+        .mosi_io_num = PIN_NUM_MOSI,
+        .miso_io_num = PIN_NUM_MOSI,
+        .sclk_io_num = PIN_NUM_CLK,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+        .flags = SPICOMMON_BUSFLAG_GPIO_PINS,
+    };
+    spi_device_interface_config_t device_config = {
+        .clock_speed_hz = 8 * 1000 * 1000,
+        .spics_io_num = -1,
+        .queue_size = 1,
+    };
+    TEST_ESP_OK(spi_bus_initialize(TEST_SPI_HOST, &bus_config, SPI_DMA_CH_AUTO));
+    TEST_ESP_OK(spi_bus_add_device(TEST_SPI_HOST, &device_config, &spi));
+    gpio_set_direction(PIN_NUM_MOSI, GPIO_MODE_INPUT_OUTPUT);
+    esp_rom_gpio_connect_out_signal(PIN_NUM_MOSI, spi_periph_signal[TEST_SPI_HOST].spid_out, false, false);
+    esp_rom_gpio_connect_in_signal(PIN_NUM_MOSI, spi_periph_signal[TEST_SPI_HOST].spiq_in, false);
+    test_dma_slave_initialize(TEST_SLAVE_HOST, &pins);
+
+    s_stop_aborting = false;
+    TEST_ASSERT_EQUAL(pdPASS, xTaskCreate(abort_task, "abort", 4096, stopped, uxTaskPriorityGet(NULL), NULL));
+    int wrong = 0;
+    for (int n = 0; n < 200; n++) {
+        for (size_t i = 0; i < size; i++) {
+            tx_data[i] = n * 31 + i * 7 + i / 251;
+        }
+        memset(rx_data, 0, size);
+        spi_transaction_t transaction = {.length = size * 8, .tx_buffer = tx_data, .rx_buffer = rx_data};
+        TEST_ESP_OK(spi_device_polling_transmit(spi, &transaction));
+        wrong += memcmp(tx_data, rx_data, size) != 0;
+    }
+    s_stop_aborting = true;
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(stopped, pdMS_TO_TICKS(2000)));
+    TEST_ASSERT_EQUAL(0, wrong);
+
+    TEST_ESP_OK(spi_slave_free(TEST_SLAVE_HOST));
+    TEST_ESP_OK(spi_bus_remove_device(spi));
+    TEST_ESP_OK(spi_bus_free(TEST_SPI_HOST));
+    vSemaphoreDelete(stopped);
+    vSemaphoreDelete(s_slave_armed);
+    s_slave_armed = NULL;
+    free(tx_data);
+    free(rx_data);
+}
+
 TEST_CASE("SPI slave DMA receives exactly full buffers", "[spi]")
 {
     const size_t sizes[] = {4, 16, 4088, 4092, 4096, 4100, 4104, 8192};
