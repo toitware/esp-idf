@@ -1637,8 +1637,10 @@ static void UART_ISR_ATTR uart_rx_intr_handler_default(void *param)
                     // Toit extension.
                     // Inform the runtime that everything has been transmitted.
                     if (p_uart->trans_total_remaining_len == 0) {
-                        UBaseType_t items_waiting;
-                        vRingbufferGetInfo(p_uart->tx_ring_buf, NULL, NULL, NULL, NULL, &items_waiting);
+                        UBaseType_t items_waiting = 0;
+                        if (p_uart->tx_buf_size > 0) {
+                            vRingbufferGetInfo(p_uart->tx_ring_buf, NULL, NULL, NULL, NULL, &items_waiting);
+                        }
                         if (items_waiting == 0) {
                             uart_event.type = UART_TX_DONE;
                         }
