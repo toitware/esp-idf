@@ -849,9 +849,6 @@ static esp_err_t rmt_tx_disable(rmt_channel_handle_t channel)
         // disable the hardware
         portENTER_CRITICAL(&channel->spinlock);
         rmt_ll_tx_enable_loop(hal->regs, channel->channel_id, false);
-#if SOC_RMT_SUPPORT_ASYNC_STOP
-        rmt_ll_tx_stop(hal->regs, channel->channel_id);
-#endif
         portEXIT_CRITICAL(&channel->spinlock);
 
         portENTER_CRITICAL(&group->spinlock);
@@ -861,7 +858,12 @@ static esp_err_t rmt_tx_disable(rmt_channel_handle_t channel)
         // The ISR might still be running on the other core. It uses the current transaction, and writes to the RMT memory.
         while (atomic_load(&tx_chan->isr_running)) {}
 
-#if !SOC_RMT_SUPPORT_ASYNC_STOP
+#if SOC_RMT_SUPPORT_ASYNC_STOP
+        // Not earlier: the ISR starts the channel again if it has only sent a part of the loops.
+        portENTER_CRITICAL(&channel->spinlock);
+        rmt_ll_tx_stop(hal->regs, channel_id);
+        portEXIT_CRITICAL(&channel->spinlock);
+#else
         // We do a trick to stop the undergoing transmission: fill the RMT memory with EOF markers, so that it ends after the current symbol, and
         // wait until the channel is idle. The trans_done event doesn't help: a loop transmission sets its raw status after each round, and the
         // ISR might already have cleared it. If we returned too early, then the late event would end the next transmission.
