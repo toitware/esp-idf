@@ -723,13 +723,24 @@ static bool uart_try_set_iomux_pin(uart_port_t uart_num, int io_num, uint32_t id
     return true;
 }
 
+static void uart_release_output_pin(uart_port_t uart_num, int io_num)
+{
+    gpio_output_disable(io_num);
+#if CONFIG_IDF_TARGET_ESP32
+    // On the ESP32, this has no effect on a pin that is connected to the UART through the IO MUX.
+    if (uart_num != CONFIG_ESP_CONSOLE_UART_NUM) {
+        gpio_func_sel(io_num, PIN_FUNC_GPIO);
+    }
+#endif
+}
+
 static void uart_release_pin(uart_port_t uart_num)
 {
     if (uart_num >= UART_NUM_MAX) {
         return;
     }
     if (uart_context[uart_num].tx_io_num >= 0) {
-        gpio_output_disable(uart_context[uart_num].tx_io_num);
+        uart_release_output_pin(uart_num, uart_context[uart_num].tx_io_num);
 #if (SOC_UART_LP_NUM >= 1)
         if (!(uart_num < SOC_UART_HP_NUM)) {
             rtc_gpio_deinit(uart_context[uart_num].tx_io_num);
@@ -758,7 +769,7 @@ static void uart_release_pin(uart_port_t uart_num)
     }
 
     if (uart_context[uart_num].rts_io_num >= 0) {
-        gpio_output_disable(uart_context[uart_num].rts_io_num);
+        uart_release_output_pin(uart_num, uart_context[uart_num].rts_io_num);
 #if (SOC_UART_LP_NUM >= 1)
         if (!(uart_num < SOC_UART_HP_NUM)) {
             rtc_gpio_deinit(uart_context[uart_num].rts_io_num);
