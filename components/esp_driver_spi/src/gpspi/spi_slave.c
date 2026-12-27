@@ -76,11 +76,6 @@ typedef struct {
     uint16_t internal_mem_align_size;
     portMUX_TYPE transaction_lock;
     const spi_slave_transaction_t * volatile abort_trans_desc;
-#if CONFIG_IDF_TARGET_ESP32
-    volatile bool abort_dma_reset_done;
-    volatile bool transaction_dma_reset_pending;
-    volatile bool transaction_dma_reset_done;
-#endif
 #ifdef CONFIG_PM_ENABLE
     esp_pm_lock_handle_t pm_lock;
 #endif
@@ -519,10 +514,6 @@ esp_err_t SPI_SLAVE_ATTR spi_slave_queue_reset(spi_host_device_t host)
     }
     spihost[host]->cur_trans.trans = NULL;
     spihost[host]->abort_trans_desc = NULL;
-#if CONFIG_IDF_TARGET_ESP32
-    spihost[host]->transaction_dma_reset_pending = false;
-    spihost[host]->transaction_dma_reset_done = false;
-#endif
 
     return ESP_OK;
 }
@@ -549,15 +540,8 @@ esp_err_t SPI_SLAVE_ATTR spi_slave_abort_transaction(spi_host_device_t host, con
         // The ISR retires the descriptor and reports completion only after the
         // peripheral and any DMA channel have been reset.
         slave->abort_trans_desc = trans_desc;
-#if CONFIG_IDF_TARGET_ESP32
-        bool dma_reset_pending = slave->transaction_dma_reset_pending;
-#else
-        bool dma_reset_pending = false;
-#endif
-        if (!dma_reset_pending) {
-            spi_ll_set_int_stat(slave->hal.hw);
-            esp_intr_enable(slave->intr);
-        }
+        spi_ll_set_int_stat(slave->hal.hw);
+        esp_intr_enable(slave->intr);
     }
     portEXIT_CRITICAL(&slave->transaction_lock);
     return ret;
@@ -620,10 +604,6 @@ esp_err_t SPI_SLAVE_ISR_ATTR spi_slave_queue_reset_isr(spi_host_device_t host)
 
     spihost[host]->cur_trans.trans = NULL;
     spihost[host]->abort_trans_desc = NULL;
-#if CONFIG_IDF_TARGET_ESP32
-    spihost[host]->transaction_dma_reset_pending = false;
-    spihost[host]->transaction_dma_reset_done = false;
-#endif
     return ESP_OK;
 }
 
@@ -712,21 +692,29 @@ static void SPI_SLAVE_ISR_ATTR s_spi_slave_prepare_data(spi_slave_t *host)
 }
 
 #if CONFIG_IDF_TARGET_ESP32
-static void SPI_SLAVE_ISR_ATTR spi_slave_restart_after_dmareset(void *arg)
+static void SPI_SLAVE_ISR_ATTR select_input_pins_function(spi_slave_t *host, int func)
 {
-    spi_slave_t *host = (spi_slave_t *)arg;
-    host->transaction_dma_reset_pending = false;
-    host->transaction_dma_reset_done = true;
-    spi_ll_set_int_stat(host->hal.hw);
-    esp_intr_enable(host->intr);
+    gpio_dev_t *gpio = GPIO_HAL_GET_HW(GPIO_PORT_0);
+    if (host->bus_config.sclk_io_num >= 0) {
+        gpio_ll_func_sel(gpio, host->bus_config.sclk_io_num, func);
+    }
+    if (host->bus_config.mosi_io_num >= 0) {
+        gpio_ll_func_sel(gpio, host->bus_config.mosi_io_num, func);
+    }
 }
 
-static void SPI_SLAVE_ISR_ATTR spi_slave_abort_after_dmareset(void *arg)
+static void SPI_SLAVE_ISR_ATTR flush_dma(spi_slave_t *host)
 {
-    spi_slave_t *host = (spi_slave_t *)arg;
-    host->abort_dma_reset_done = true;
-    spi_ll_set_int_stat(host->hal.hw);
-    esp_intr_enable(host->intr);
+    // The host is a master for a moment, and would drive the clock and MOSI if they are connected through the IO MUX.
+    // The GPIO matrix only connects the inputs of these pins.
+    if (bus_is_iomux(host)) {
+        select_input_pins_function(host, PIN_FUNC_GPIO);
+        spi_slave_hal_dma_flush_rx(&host->hal);
+        // The number of the function is the same for all SPI hosts.
+        select_input_pins_function(host, SPI2_FUNC_NUM);
+    } else {
+        spi_slave_hal_dma_flush_rx(&host->hal);
+    }
 }
 #endif  //#if CONFIG_IDF_TARGET_ESP32
 
@@ -754,21 +742,8 @@ static void SPI_SLAVE_ISR_ATTR spi_intr(void *arg)
         }
 
 #if CONFIG_IDF_TARGET_ESP32
-        host->transaction_dma_reset_pending = false;
-        host->transaction_dma_reset_done = false;
         if (use_dma) {
-            if (!host->abort_dma_reset_done) {
-                bool reset_done = spicommon_dmaworkaround_req_reset(
-                                      host->dma_ctx->tx_dma_chan.chan_id,
-                                      spi_slave_abort_after_dmareset,
-                                      host);
-                spicommon_dmaworkaround_idle(host->dma_ctx->tx_dma_chan.chan_id);
-                if (!reset_done) {
-                    esp_intr_disable(host->intr);
-                    goto isr_exit;
-                }
-            }
-            host->abort_dma_reset_done = false;
+            flush_dma(host);
         }
 #elif SOC_GDMA_SUPPORTED
         if (use_dma) {
@@ -799,55 +774,26 @@ static void SPI_SLAVE_ISR_ATTR spi_intr(void *arg)
         goto dispatch_next;
     }
 
-    bool transaction_dma_reset_done = false;
-#if CONFIG_IDF_TARGET_ESP32
-    transaction_dma_reset_done = host->transaction_dma_reset_done;
-    host->transaction_dma_reset_done = false;
-#endif
     assert(spi_slave_hal_usr_is_done(hal));
 
     if (host->cur_trans.trans) {
-        if (!transaction_dma_reset_done) {
-            // When DMA is enabled, the slave rx dma suffers from unexpected transactions. Forbid reading until transaction ready.
-            if (use_dma) {
-                freeze_cs(host);
-            }
-
-            spi_slave_hal_store_result(hal);
-            host->cur_trans.trans->trans_len = spi_slave_hal_get_rcv_bitlen(hal);
-
-#if CONFIG_IDF_TARGET_ESP32
-            // This workaround is only for ESP32. Do not return the descriptor
-            // while a shared DMA reset is pending: the DMA engine may still
-            // own and write the receive buffer.
-            if (spi_slave_hal_dma_need_reset(hal)) {
-                // On ESP32, actual_tx_dma_chan and actual_rx_dma_chan are always same.
-                bool reset_done = spicommon_dmaworkaround_req_reset(
-                                      host->dma_ctx->tx_dma_chan.chan_id,
-                                      spi_slave_restart_after_dmareset,
-                                      host);
-                if (!reset_done) {
-                    host->transaction_dma_reset_pending = true;
-                    spicommon_dmaworkaround_idle(host->dma_ctx->tx_dma_chan.chan_id);
-                    esp_intr_disable(host->intr);
-                    goto isr_exit;
-                }
-            }
-#endif  //#if CONFIG_IDF_TARGET_ESP32
-        }
-
-#if CONFIG_IDF_TARGET_ESP32
-        // Release the shared DMA channel before returning the descriptor. A
-        // completion callback may immediately reuse its buffers and queue the
-        // next transaction from another core.
+        // When DMA is enabled, the slave rx dma suffers from unexpected transactions. Forbid reading until transaction ready.
         if (use_dma) {
-            spicommon_dmaworkaround_idle(host->dma_ctx->tx_dma_chan.chan_id);
-            if (spicommon_dmaworkaround_reset_in_progress()) {
-                esp_intr_disable(host->intr);
-                goto isr_exit;
-            }
+            freeze_cs(host);
         }
-#endif
+
+        spi_slave_hal_store_result(hal);
+        host->cur_trans.trans->trans_len = spi_slave_hal_get_rcv_bitlen(hal);
+
+#if CONFIG_IDF_TARGET_ESP32
+        // This workaround is only for ESP32. Flush the DMA before returning
+        // the descriptor: until then it may own and write the receive buffer.
+        // This doesn't need the other DMA channel to be idle, as it may be
+        // used by a slave that waits for its master for any time.
+        if (spi_slave_hal_dma_need_flush(hal)) {
+            flush_dma(host);
+        }
+#endif  //#if CONFIG_IDF_TARGET_ESP32
 
 #if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE   //invalidate here to let user access rx data in post_cb if possible
         if (use_dma && host->cur_trans.rx_buffer) {
@@ -885,14 +831,6 @@ dispatch_next:
         hal->bitlen = priv_trans.trans->length;
         hal->rx_buffer = priv_trans.rx_buffer;
         hal->tx_buffer = priv_trans.tx_buffer;
-
-#if CONFIG_IDF_TARGET_ESP32
-        if (use_dma) {
-            //This workaround is only for esp32
-            //On ESP32, actual_tx_dma_chan and actual_rx_dma_chan are always same
-            spicommon_dmaworkaround_transfer_active(host->dma_ctx->tx_dma_chan.chan_id);
-        }
-#endif  //#if CONFIG_IDF_TARGET_ESP32
 
         spi_slave_hal_hw_reset(hal);
         s_spi_slave_prepare_data(host);

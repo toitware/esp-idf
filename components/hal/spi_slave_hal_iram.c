@@ -117,14 +117,14 @@ uint32_t spi_slave_hal_get_rcv_bitlen(spi_slave_hal_context_t *hal)
 
 #if CONFIG_IDF_TARGET_ESP32
 //This workaround is only for esp32
-bool spi_slave_hal_dma_need_reset(const spi_slave_hal_context_t *hal)
+bool spi_slave_hal_dma_need_flush(const spi_slave_hal_context_t *hal)
 {
     if (!hal->use_dma || !hal->rx_buffer) {
         return false;
     }
     // In case CS goes high before the hardware limit, the transfer ends while the DMA channel still thinks it's going.
     // The end of this transfer then stays pending and ends the next one after its first word, so in that case we need to
-    // reset the channel. There are two ways to detect it:
+    // flush the channel. There are two ways to detect it:
     // - A descriptor isn't given back: its owner is still set to DMA.
     // - All descriptors are full, but none of them is marked as the end. This happens for every transfer that fills the
     //   buffer exactly, as the hardware limit is one word above the size of the buffer (see spi_slave_hal_rx_bitlen).
@@ -137,5 +137,22 @@ bool spi_slave_hal_dma_need_reset(const spi_slave_hal_context_t *hal)
         }
     }
     return true;
+}
+
+void spi_slave_hal_dma_flush_rx(const spi_slave_hal_context_t *hal)
+{
+    // The resets of a single channel (in_rst, ahbm_rst, ahbm_fifo_rst, the reset of the SPI host) keep the pending end.
+    // The reset of the DMA removes it, but it also resets the channel of the other SPI host, which may be waiting for
+    // its master for any time. So let the DMA finish: if the host receives a single word as a master, the pending end
+    // and the end of this word both go to the descriptor below. The DMA may write one word.
+    static uint32_t dummy_word;
+    spi_dma_desc_t *desc = hal->dmadesc_rx;
+    desc->dw0.size = sizeof(dummy_word);
+    desc->dw0.length = 0;
+    desc->dw0.suc_eof = 0;
+    desc->dw0.owner = 1;
+    desc->buffer = &dummy_word;
+    desc->next = NULL;
+    spi_ll_slave_receive_dummy_word(hal->hw, (lldesc_t *)desc);
 }
 #endif //#if CONFIG_IDF_TARGET_ESP32

@@ -207,16 +207,29 @@ uint32_t spi_slave_hal_get_rcv_bitlen(spi_slave_hal_context_t *hal);
 
 #if CONFIG_IDF_TARGET_ESP32
 /**
- * Check whether we need to reset the DMA according to the status of last transactions.
+ * Check whether the end of the last transaction may still be pending in the DMA.
  *
- * In ESP32, sometimes we may need to reset the DMA for the slave before the
- * next transaction. Call this to check it.
+ * In ESP32, the DMA doesn't always finish a transaction of the slave. What is
+ * left would end the next transaction. Call this to check it, and
+ * ``spi_slave_hal_dma_flush_rx`` before the next transaction if it returns true.
  *
  * @param hal Context of the HAL layer.
  *
- * @return true if reset is needed, else false.
+ * @return true if the DMA must be flushed, else false.
  */
-bool spi_slave_hal_dma_need_reset(const spi_slave_hal_context_t *hal);
+bool spi_slave_hal_dma_need_flush(const spi_slave_hal_context_t *hal);
+
+/**
+ * Remove what the last transaction has left in the RX DMA of this host.
+ *
+ * The other DMA channel isn't affected. The host must not be selected (CS is
+ * high), and the descriptors and the buffer of the last transaction must not be
+ * needed by the DMA any more. ``spi_slave_hal_dma_need_flush`` can't be used
+ * after this call.
+ *
+ * @param hal Context of the HAL layer.
+ */
+void spi_slave_hal_dma_flush_rx(const spi_slave_hal_context_t *hal);
 #endif //#if CONFIG_IDF_TARGET_ESP32
 
 #endif  //#if SOC_GPSPI_SUPPORTED
