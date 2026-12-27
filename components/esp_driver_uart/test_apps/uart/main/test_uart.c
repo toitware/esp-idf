@@ -455,7 +455,7 @@ TEST_CASE("uart tx ring buffer free space test", "[uart]")
         TEST_ESP_OK(uart_param_config(uart_num, &uart_config));
         TEST_ESP_OK(uart_driver_install(uart_num, 256, 1024 * 2, 20, NULL, 0));
         // Let CTS be high, so that transmission is blocked
-        esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, uart_periph_signal[uart_num].pins[SOC_UART_PERIPH_SIGNAL_CTS].signal, false);
+        esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, uart_periph_signal[uart_num].pins[SOC_UART_CTS_PIN_IDX].signal, false);
 
         // When nothing pushed to the TX ring buffer, the free space should be the full capacity
         size_t tx_buffer_free_space;
@@ -475,7 +475,7 @@ TEST_CASE("uart tx ring buffer free space test", "[uart]")
         TEST_ASSERT_EQUAL_INT(0, tx_buffer_free_space); // tx buffer is full
 
         // Let CTS be low, so that transmission is unblocked
-        esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, uart_periph_signal[uart_num].pins[SOC_UART_PERIPH_SIGNAL_CTS].signal, false);
+        esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, uart_periph_signal[uart_num].pins[SOC_UART_CTS_PIN_IDX].signal, false);
         uart_wait_tx_done(uart_num, portMAX_DELAY);
         uart_get_tx_buffer_free_size(uart_num, &tx_buffer_free_space);
         TEST_ASSERT_EQUAL_INT(2020, tx_buffer_free_space); // tx buffer is back to full capacity
@@ -636,3 +636,37 @@ TEST_CASE("uart in one-wire mode", "[uart]")
 
     TEST_ESP_OK(uart_driver_delete(uart_num));
 }
+
+#if SOC_UART_HP_NUM > 2
+TEST_CASE("uart delete the driver while data is being sent", "[uart][hp-uart-only]")
+{
+    uint8_t old_data[SOC_UART_FIFO_LEN];
+    uint8_t new_data[BUF_SIZE];
+    uint8_t received[BUF_SIZE];
+    memset(old_data, 0xaa, sizeof(old_data));
+    for (int i = 0; i < BUF_SIZE; i++) {
+        new_data[i] = i;
+    }
+
+    // Not the port of the console.
+    for (uart_port_t uart_num = UART_NUM_1; uart_num <= UART_NUM_2; uart_num++) {
+        for (int delay = 0; delay < 100; delay += 7) {
+            uart_config(uart_num, 9600, UART_SCLK_DEFAULT);
+            TEST_ASSERT_GREATER_THAN(0, uart_tx_chars(uart_num, (const char *)old_data, sizeof(old_data)));
+            vTaskDelay(pdMS_TO_TICKS(delay));
+            TEST_ESP_OK(uart_driver_delete(uart_num));
+
+            // The next user of the port must neither send old data nor lose new data.
+            uart_config(uart_num, UART_BAUD_115200, UART_SCLK_DEFAULT);
+            TEST_ESP_OK(uart_flush_input(uart_num));
+            for (int round = 0; round < 2; round++) {
+                memset(received, 0, sizeof(received));
+                TEST_ASSERT_EQUAL(BUF_SIZE, uart_write_bytes(uart_num, new_data, BUF_SIZE));
+                TEST_ASSERT_EQUAL(BUF_SIZE, uart_read_bytes(uart_num, received, BUF_SIZE, pdMS_TO_TICKS(100)));
+                TEST_ASSERT_EQUAL_HEX8_ARRAY(new_data, received, BUF_SIZE);
+            }
+            TEST_ESP_OK(uart_driver_delete(uart_num));
+        }
+    }
+}
+#endif

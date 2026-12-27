@@ -32,6 +32,8 @@
 #include "esp_clk_tree.h"
 #include "sdkconfig.h"
 #include "esp_rom_gpio.h"
+#include "esp_rom_sys.h"
+#include "soc/soc.h"
 #if (SOC_UART_LP_NUM >= 1)
 #include "driver/rtc_io.h"
 #include "hal/rtc_io_ll.h"
@@ -721,13 +723,24 @@ static bool uart_try_set_iomux_pin(uart_port_t uart_num, int io_num, uint32_t id
     return true;
 }
 
+static void uart_release_output_pin(uart_port_t uart_num, int io_num)
+{
+    gpio_output_disable(io_num);
+#if CONFIG_IDF_TARGET_ESP32
+    // On the ESP32, this has no effect on a pin that is connected to the UART through the IO MUX.
+    if (uart_num != CONFIG_ESP_CONSOLE_UART_NUM) {
+        gpio_func_sel(io_num, PIN_FUNC_GPIO);
+    }
+#endif
+}
+
 static void uart_release_pin(uart_port_t uart_num)
 {
     if (uart_num >= UART_NUM_MAX) {
         return;
     }
     if (uart_context[uart_num].tx_io_num >= 0) {
-        gpio_output_disable(uart_context[uart_num].tx_io_num);
+        uart_release_output_pin(uart_num, uart_context[uart_num].tx_io_num);
 #if (SOC_UART_LP_NUM >= 1)
         if (!(uart_num < SOC_UART_HP_NUM)) {
             rtc_gpio_deinit(uart_context[uart_num].tx_io_num);
@@ -756,7 +769,7 @@ static void uart_release_pin(uart_port_t uart_num)
     }
 
     if (uart_context[uart_num].rts_io_num >= 0) {
-        gpio_output_disable(uart_context[uart_num].rts_io_num);
+        uart_release_output_pin(uart_num, uart_context[uart_num].rts_io_num);
 #if (SOC_UART_LP_NUM >= 1)
         if (!(uart_num < SOC_UART_HP_NUM)) {
             rtc_gpio_deinit(uart_context[uart_num].rts_io_num);
@@ -1431,8 +1444,10 @@ static void UART_ISR_ATTR uart_rx_intr_handler_default(void *param)
                 // Toit extension.
                 // Inform the runtime that everything has been transmitted.
                 if (p_uart->trans_total_remaining_len == 0) {
-                    UBaseType_t items_waiting;
-                    vRingbufferGetInfo(p_uart->tx_ring_buf, NULL, NULL, NULL, NULL, &items_waiting);
+                    UBaseType_t items_waiting = 0;
+                    if (p_uart->tx_buf_size > 0) {
+                        vRingbufferGetInfo(p_uart->tx_ring_buf, NULL, NULL, NULL, NULL, &items_waiting);
+                    }
                     if (items_waiting == 0) {
                         uart_event.type = UART_TX_DONE;
                     }
@@ -1997,6 +2012,31 @@ err:
     return ret;
 }
 
+#if CONFIG_IDF_TARGET_ESP32
+/*
+ * The TX FIFOs of UART1 and UART2 can't be reset on the ESP32 (see `uart_ll_txfifo_rst`). A reset of the peripheral while
+ * there are still bytes in the FIFO leaves its read and write positions different, and everything that is sent afterwards
+ * is wrong, until the chip restarts. So let the hardware send the remaining bytes. The pins must already be released.
+ */
+static void uart_drain_txfifo(uart_port_t uart_num)
+{
+    uart_hal_context_t *hal = &(uart_context[uart_num].hal);
+    UART_ENTER_CRITICAL(&(uart_context[uart_num].spinlock));
+    // Nothing may hold the transmitter back.
+    uart_hal_set_sw_flow_ctrl(hal, NULL, false);
+    uart_hal_set_hw_flow_ctrl(hal, UART_HW_FLOWCTRL_DISABLE, 0);
+    uart_hal_set_mode(hal, UART_MODE_UART);
+    // As fast as possible: a full FIFO takes less than 0.3 ms.
+    uart_hal_set_sclk(hal, UART_SCLK_APB);
+    uart_hal_set_baudrate(hal, UART_BITRATE_MAX, APB_CLK_FREQ);
+    UART_EXIT_CRITICAL(&(uart_context[uart_num].spinlock));
+    // The limit is only a precaution.
+    for (int i = 0; i < 2000 && !uart_hal_is_tx_idle(hal); i++) {
+        esp_rom_delay_us(1);
+    }
+}
+#endif
+
 //Make sure no other tasks are still using UART before you call this function
 esp_err_t uart_driver_delete(uart_port_t uart_num)
 {
@@ -2012,6 +2052,11 @@ esp_err_t uart_driver_delete(uart_port_t uart_num)
     uart_disable_rx_intr(uart_num);
     uart_disable_tx_intr(uart_num);
     uart_pattern_link_free(uart_num);
+#if CONFIG_IDF_TARGET_ESP32
+    if (uart_num != CONFIG_ESP_CONSOLE_UART_NUM) {
+        uart_drain_txfifo(uart_num);
+    }
+#endif
     uart_free_driver_obj(p_uart_obj[uart_num]);
     p_uart_obj[uart_num] = NULL;
 
