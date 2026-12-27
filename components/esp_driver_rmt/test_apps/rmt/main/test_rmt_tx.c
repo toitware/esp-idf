@@ -636,9 +636,12 @@ TEST_CASE("rmt transaction after an aborted one", "[rmt]")
     TEST_ESP_OK(rmt_new_copy_encoder(&copy_encoder_config, &copy_encoder));
 
     static rmt_symbol_word_t symbols[SOC_RMT_MEM_WORDS_PER_CHANNEL - 2];
-    const int loop_counts[] = {-1, 0};
+    const int loop_counts[] = {-1, 0, -1};
     const uint32_t durations[] = {50, 1000, 30000};
-    for (int l = 0; l < 2; l++) {
+    for (int l = 0; l < 3; l++) {
+        // the last loop has short rounds, and is aborted after the first one
+        const bool abort_later = l == 2;
+        const size_t symbols_size = abort_later ? sizeof(rmt_symbol_word_t) : sizeof(symbols);
         for (int d = 0; d < 3; d++) {
             // the longest transmission takes almost 4 seconds
             for (int i = 0; i < SOC_RMT_MEM_WORDS_PER_CHANNEL - 2; i++) {
@@ -649,14 +652,14 @@ TEST_CASE("rmt transaction after an aborted one", "[rmt]")
                     .duration1 = durations[d],
                 };
             }
-            printf("abort a transmission, loop_count=%d, duration=%"PRIu32"us\r\n", loop_counts[l], durations[d]);
+            printf("abort a transmission, loop_count=%d, duration=%"PRIu32"us%s\r\n", loop_counts[l], durations[d], abort_later ? ", after a round" : "");
             for (int i = 0; i < 10; i++) {
                 rmt_transmit_config_t transmit_config = {
                     .loop_count = loop_counts[l],
                 };
                 TEST_ESP_OK(rmt_enable(tx_channel));
-                TEST_ESP_OK(rmt_transmit(tx_channel, copy_encoder, symbols, sizeof(symbols), &transmit_config));
-                esp_rom_delay_us(200 + 100 * i);
+                TEST_ESP_OK(rmt_transmit(tx_channel, copy_encoder, symbols, symbols_size, &transmit_config));
+                esp_rom_delay_us(200 + 100 * i + (abort_later ? 2 * durations[d] : 0));
                 TEST_ESP_OK(rmt_disable(tx_channel));
                 TEST_ESP_OK(rmt_tx_wait_all_done(tx_channel, 0));
 
