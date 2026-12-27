@@ -440,3 +440,112 @@ TEST_CASE("rmt rx filter functionality", "[rmt]")
         test_rmt_receive_filter(clk_srcs[i]);
     }
 }
+
+typedef struct {
+    size_t total_symbols;
+} test_simple_encoder_ctx_t;
+
+TEST_RMT_CALLBACK_ATTR
+static size_t test_rmt_count_encoder_cb(const void *data, size_t data_size, size_t symbols_written, size_t symbols_free,
+                                        rmt_symbol_word_t *symbols, bool *done, void *arg)
+{
+    test_simple_encoder_ctx_t *ctx = (test_simple_encoder_ctx_t *)arg;
+    size_t count = 0;
+    while (count < symbols_free && symbols_written + count < ctx->total_symbols) {
+        // every symbol has a different length, so that a lost or repeated one is noticed
+        symbols[count] = (rmt_symbol_word_t) {
+            .level0 = 1,
+            .duration0 = 10 + (symbols_written + count) % 50,
+            .level1 = 0,
+            .duration1 = 10,
+        };
+        count++;
+    }
+    // report the end together with the last symbol, also if that one used the last free space
+    *done = symbols_written + count == ctx->total_symbols;
+    return count;
+}
+
+static void test_rmt_simple_encoder_ends_at_boundary(bool tx_with_dma)
+{
+    const size_t block = SOC_RMT_MEM_WORDS_PER_CHANNEL;
+    const size_t buffer_symbols = block * 2;
+    rmt_symbol_word_t *receive_user_buf = heap_caps_calloc(buffer_symbols, sizeof(rmt_symbol_word_t), MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    TEST_ASSERT_NOT_NULL(receive_user_buf);
+
+    rmt_rx_channel_config_t rx_channel_cfg = {
+        .clk_src = RMT_CLK_SRC_DEFAULT,
+        .resolution_hz = 1000000, // 1MHz, 1 tick = 1us
+        .mem_block_symbols = block * 2,
+        .gpio_num = TEST_RMT_GPIO_NUM_A,
+    };
+    rmt_channel_handle_t rx_channel = NULL;
+    TEST_ESP_OK(rmt_new_rx_channel(&rx_channel_cfg, &rx_channel));
+    rmt_rx_event_callbacks_t cbs = {
+        .on_recv_done = test_rmt_received_done,
+    };
+    test_rx_user_data_t test_user_data = {
+        .task_to_notify = xTaskGetCurrentTaskHandle(),
+    };
+    TEST_ESP_OK(rmt_rx_register_event_callbacks(rx_channel, &cbs, &test_user_data));
+
+    rmt_tx_channel_config_t tx_channel_cfg = {
+        .clk_src = RMT_CLK_SRC_DEFAULT,
+        .resolution_hz = 1000000, // 1MHz, 1 tick = 1us
+        .mem_block_symbols = block,
+        .trans_queue_depth = 4,
+        .gpio_num = TEST_RMT_GPIO_NUM_A,
+        .flags.with_dma = tx_with_dma,
+    };
+    rmt_channel_handle_t tx_channel = NULL;
+    TEST_ESP_OK(rmt_new_tx_channel(&tx_channel_cfg, &tx_channel));
+
+    test_simple_encoder_ctx_t ctx = {};
+    rmt_simple_encoder_config_t encoder_cfg = {
+        .callback = test_rmt_count_encoder_cb,
+        .arg = &ctx,
+        .min_chunk_size = 1,
+    };
+    rmt_encoder_handle_t encoder = NULL;
+    TEST_ESP_OK(rmt_new_simple_encoder(&encoder_cfg, &encoder));
+    TEST_ESP_OK(rmt_enable(tx_channel));
+    TEST_ESP_OK(rmt_enable(rx_channel));
+
+    rmt_transmit_config_t transmit_config = {
+        .loop_count = 0, // no loop
+    };
+    rmt_receive_config_t rx_config = {
+        .signal_range_min_ns = 1000,
+        .signal_range_max_ns = 1000000,
+    };
+    const uint8_t payload = 0; // not used by the encoder
+    const size_t sizes[] = {block - 1, block, block + 1, block * 3 / 2, block * 2 - 1};
+    for (int i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        printf("send %zu symbols\r\n", sizes[i]);
+        ctx.total_symbols = sizes[i];
+        test_user_data.received_symbol_num = 0;
+        TEST_ESP_OK(rmt_receive(rx_channel, receive_user_buf, buffer_symbols * sizeof(rmt_symbol_word_t), &rx_config));
+        TEST_ESP_OK(rmt_transmit(tx_channel, encoder, &payload, sizeof(payload), &transmit_config));
+        TEST_ESP_OK(rmt_tx_wait_all_done(tx_channel, 1000));
+        TEST_ASSERT_NOT_EQUAL(0, ulTaskNotifyTake(pdFALSE, pdMS_TO_TICKS(1000)));
+        TEST_ASSERT_EQUAL(sizes[i], test_user_data.received_symbol_num);
+        for (int j = 0; j < sizes[i]; j++) {
+            TEST_ASSERT_INT_WITHIN(2, 10 + j % 50, receive_user_buf[j].duration0);
+        }
+    }
+
+    TEST_ESP_OK(rmt_disable(tx_channel));
+    TEST_ESP_OK(rmt_disable(rx_channel));
+    TEST_ESP_OK(rmt_del_channel(rx_channel));
+    TEST_ESP_OK(rmt_del_channel(tx_channel));
+    TEST_ESP_OK(rmt_del_encoder(encoder));
+    free(receive_user_buf);
+}
+
+TEST_CASE("rmt simple encoder ends at the memory boundary", "[rmt]")
+{
+    test_rmt_simple_encoder_ends_at_boundary(false);
+#if SOC_RMT_SUPPORT_DMA
+    test_rmt_simple_encoder_ends_at_boundary(true);
+#endif
+}
