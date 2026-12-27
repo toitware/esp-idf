@@ -5,6 +5,7 @@
  */
 
 #include "esp_rom_gpio.h"
+#include "esp_rom_sys.h"
 #include "esp_memory_utils.h"
 #include "soc/rtc.h"
 #include "esp_cache.h"
@@ -818,13 +819,30 @@ static esp_err_t rmt_tx_disable(rmt_channel_handle_t channel)
 
     // can disable the channel when it's in `enable` or `run` state
     bool valid_state = false;
-    rmt_fsm_t expected_fsm = RMT_FSM_ENABLE;
-    if (atomic_compare_exchange_strong(&channel->fsm, &expected_fsm, RMT_FSM_WAIT)) {
-        valid_state = true;
+    bool was_running = false;
+    rmt_fsm_t expected_fsm = RMT_FSM_INIT;
+    // If a transaction ends right now, then the ISR on the other core changes the state from `run` to `enable`, with `wait` in between. This only
+    // takes a moment, so try again. The limit is a precaution.
+    for (int i = 0; i < 1000; i++) {
+        if (i > 0) {
+            esp_rom_delay_us(1);
+        }
+        expected_fsm = RMT_FSM_ENABLE;
+        if (atomic_compare_exchange_strong(&channel->fsm, &expected_fsm, RMT_FSM_WAIT)) {
+            valid_state = true;
+            break;
+        }
+        expected_fsm = RMT_FSM_RUN;
+        if (atomic_compare_exchange_strong(&channel->fsm, &expected_fsm, RMT_FSM_WAIT)) {
+            valid_state = true;
+            was_running = true;
+            break;
+        }
+        if (expected_fsm == RMT_FSM_INIT) {
+            break;
+        }
     }
-    expected_fsm = RMT_FSM_RUN;
-    if (atomic_compare_exchange_strong(&channel->fsm, &expected_fsm, RMT_FSM_WAIT)) {
-        valid_state = true;
+    if (was_running) {
         // disable the hardware
         portENTER_CRITICAL(&channel->spinlock);
         rmt_ll_tx_enable_loop(hal->regs, channel->channel_id, false);
