@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 #include "sdkconfig.h"
@@ -11,8 +12,10 @@
 #include "unity.h"
 #include "driver/rmt_tx.h"
 #include "driver/gpio.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "soc/soc_caps.h"
+#include "hal/rmt_ll.h"
 #include "test_util_rmt_encoders.h"
 #include "test_board.h"
 
@@ -497,6 +500,199 @@ static void test_rmt_tx_nec_carrier(size_t mem_block_symbols, bool with_dma)
     TEST_ESP_OK(rmt_del_channel(tx_channel));
     TEST_ESP_OK(rmt_del_encoder(nec_encoder));
 }
+
+TEST_CASE("rmt transaction after an aborted one", "[rmt]")
+{
+    rmt_tx_channel_config_t tx_channel_cfg = {
+        .clk_src = RMT_CLK_SRC_DEFAULT,
+        .resolution_hz = 1000000, // 1MHz, 1 tick = 1us
+        .mem_block_symbols = SOC_RMT_MEM_WORDS_PER_CHANNEL,
+        .gpio_num = TEST_RMT_GPIO_NUM_B,
+        .trans_queue_depth = 5,
+    };
+    rmt_channel_handle_t tx_channel = NULL;
+    TEST_ESP_OK(rmt_new_tx_channel(&tx_channel_cfg, &tx_channel));
+    rmt_encoder_t *copy_encoder = NULL;
+    rmt_copy_encoder_config_t copy_encoder_config = {};
+    TEST_ESP_OK(rmt_new_copy_encoder(&copy_encoder_config, &copy_encoder));
+
+    static rmt_symbol_word_t symbols[SOC_RMT_MEM_WORDS_PER_CHANNEL - 2];
+    const int loop_counts[] = {-1, 0, -1};
+    const uint32_t durations[] = {50, 1000, 30000};
+    for (int l = 0; l < 3; l++) {
+        // the last loop has short rounds, and is aborted after the first one
+        const bool abort_later = l == 2;
+        const size_t symbols_size = abort_later ? sizeof(rmt_symbol_word_t) : sizeof(symbols);
+        for (int d = 0; d < 3; d++) {
+            // the longest transmission takes almost 4 seconds
+            for (int i = 0; i < SOC_RMT_MEM_WORDS_PER_CHANNEL - 2; i++) {
+                symbols[i] = (rmt_symbol_word_t) {
+                    .level0 = 1,
+                    .duration0 = durations[d],
+                    .level1 = 0,
+                    .duration1 = durations[d],
+                };
+            }
+            printf("abort a transmission, loop_count=%d, duration=%"PRIu32"us%s\r\n", loop_counts[l], durations[d], abort_later ? ", after a round" : "");
+            for (int i = 0; i < 10; i++) {
+                rmt_transmit_config_t transmit_config = {
+                    .loop_count = loop_counts[l],
+                };
+                TEST_ESP_OK(rmt_enable(tx_channel));
+                TEST_ESP_OK(rmt_transmit(tx_channel, copy_encoder, symbols, symbols_size, &transmit_config));
+                esp_rom_delay_us(200 + 100 * i + (abort_later ? 2 * durations[d] : 0));
+                TEST_ESP_OK(rmt_disable(tx_channel));
+                TEST_ESP_OK(rmt_tx_wait_all_done(tx_channel, 0));
+
+                // the end of the aborted transmission must not end this one
+                rmt_symbol_word_t symbol = {
+                    .level0 = 1,
+                    .duration0 = 1000,
+                    .level1 = 0,
+                    .duration1 = 1000,
+                };
+                transmit_config.loop_count = 0;
+                TEST_ESP_OK(rmt_enable(tx_channel));
+                int64_t start = esp_timer_get_time();
+                TEST_ESP_OK(rmt_transmit(tx_channel, copy_encoder, &symbol, sizeof(symbol), &transmit_config));
+                TEST_ESP_OK(rmt_tx_wait_all_done(tx_channel, 1000));
+                TEST_ASSERT_GREATER_OR_EQUAL(1900, (int)(esp_timer_get_time() - start));
+                TEST_ESP_OK(rmt_disable(tx_channel));
+            }
+        }
+    }
+
+    TEST_ESP_OK(rmt_del_channel(tx_channel));
+    TEST_ESP_OK(rmt_del_encoder(copy_encoder));
+}
+
+typedef struct {
+    rmt_channel_handle_t tx_channel;
+    rmt_encoder_handle_t encoder;
+    TaskHandle_t main_task;
+    int still_running;
+} test_abort_long_trans_context_t;
+
+static void test_abort_long_trans_task(void *args)
+{
+    test_abort_long_trans_context_t *ctx = (test_abort_long_trans_context_t *)args;
+    static rmt_symbol_word_t symbols[SOC_RMT_MEM_WORDS_PER_CHANNEL * 4];
+    for (int i = 0; i < SOC_RMT_MEM_WORDS_PER_CHANNEL * 4; i++) {
+        symbols[i] = (rmt_symbol_word_t) {
+            .level0 = 1,
+            .duration0 = 5,
+            .level1 = 0,
+            .duration1 = 5,
+        };
+    }
+    rmt_transmit_config_t transmit_config = {
+        .loop_count = 0,
+    };
+    for (int i = 0; i < 5000; i++) {
+        TEST_ESP_OK(rmt_enable(ctx->tx_channel));
+        TEST_ESP_OK(rmt_transmit(ctx->tx_channel, ctx->encoder, symbols, sizeof(symbols), &transmit_config));
+        // stop at different places of the transmission, also while the ISR encodes the last symbols
+        esp_rom_delay_us(i % 250);
+        TEST_ESP_OK(rmt_disable(ctx->tx_channel));
+    }
+    xTaskNotifyGive(ctx->main_task);
+    vTaskDelete(NULL);
+}
+
+TEST_CASE("rmt abort long transactions from each core", "[rmt]")
+{
+    rmt_tx_channel_config_t tx_channel_cfg = {
+        .clk_src = RMT_CLK_SRC_DEFAULT,
+        .resolution_hz = 10000000, // 10MHz, 1 tick = 0.1us, 1 symbol = 1us
+        .mem_block_symbols = SOC_RMT_MEM_WORDS_PER_CHANNEL,
+        .gpio_num = TEST_RMT_GPIO_NUM_B,
+        .trans_queue_depth = 1,
+    };
+    test_abort_long_trans_context_t ctx = {
+        .main_task = xTaskGetCurrentTaskHandle(),
+    };
+    // the interrupt belongs to the core that creates the channel
+    TEST_ESP_OK(rmt_new_tx_channel(&tx_channel_cfg, &ctx.tx_channel));
+    rmt_copy_encoder_config_t copy_encoder_config = {};
+    TEST_ESP_OK(rmt_new_copy_encoder(&copy_encoder_config, &ctx.encoder));
+
+    for (int core = 0; core < portNUM_PROCESSORS; core++) {
+        printf("abort transmissions from core %d\r\n", core);
+        TEST_ASSERT_EQUAL(pdPASS, xTaskCreatePinnedToCore(test_abort_long_trans_task, "abort", 4096, &ctx, 5, NULL, core));
+        TEST_ASSERT_NOT_EQUAL(0, ulTaskNotifyTake(pdFALSE, pdMS_TO_TICKS(20000)));
+    }
+
+    // let the idle task delete the other ones
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ESP_OK(rmt_del_channel(ctx.tx_channel));
+    TEST_ESP_OK(rmt_del_encoder(ctx.encoder));
+}
+
+#if SOC_RMT_SUPPORT_TX_LOOP_COUNT
+static void test_abort_loops_task(void *args)
+{
+    test_abort_long_trans_context_t *ctx = (test_abort_long_trans_context_t *)args;
+    static const rmt_symbol_word_t symbol = {
+        .level0 = 1,
+        .duration0 = 200,
+        .level1 = 0,
+        .duration1 = 200,
+    };
+    // more than one interrupt, as one part has at most RMT_LL_MAX_LOOP_COUNT_PER_BATCH rounds of 40us
+    rmt_transmit_config_t transmit_config = {
+        .loop_count = RMT_LL_MAX_LOOP_COUNT_PER_BATCH * 4,
+    };
+    for (int i = 0; i < 120; i++) {
+        TEST_ESP_OK(rmt_enable(ctx->tx_channel));
+        TEST_ESP_OK(rmt_transmit(ctx->tx_channel, ctx->encoder, &symbol, sizeof(symbol), &transmit_config));
+        // stop around the end of the first part, when the ISR starts the next one
+        esp_rom_delay_us(RMT_LL_MAX_LOOP_COUNT_PER_BATCH * 40 - 20 + i % 40);
+        TEST_ESP_OK(rmt_disable(ctx->tx_channel));
+        // the loop mode is already off, so the channel would only send one more round
+        esp_rom_delay_us(1);
+        int level = gpio_get_level(TEST_RMT_GPIO_NUM_B);
+        bool changed = false;
+        for (int64_t end = esp_timer_get_time() + 50; esp_timer_get_time() < end;) {
+            changed |= gpio_get_level(TEST_RMT_GPIO_NUM_B) != level;
+        }
+        ctx->still_running += changed;
+    }
+    xTaskNotifyGive(ctx->main_task);
+    vTaskDelete(NULL);
+}
+
+TEST_CASE("rmt abort a loop that is sent in several parts from each core", "[rmt]")
+{
+    rmt_tx_channel_config_t tx_channel_cfg = {
+        .clk_src = RMT_CLK_SRC_DEFAULT,
+        .resolution_hz = 10000000, // 10MHz, 1 tick = 0.1us
+        .mem_block_symbols = SOC_RMT_MEM_WORDS_PER_CHANNEL,
+        .gpio_num = TEST_RMT_GPIO_NUM_B,
+        .trans_queue_depth = 1,
+    };
+    test_abort_long_trans_context_t ctx = {
+        .main_task = xTaskGetCurrentTaskHandle(),
+    };
+    // the interrupt belongs to the core that creates the channel
+    TEST_ESP_OK(rmt_new_tx_channel(&tx_channel_cfg, &ctx.tx_channel));
+    TEST_ESP_OK(gpio_input_enable(TEST_RMT_GPIO_NUM_B));
+    rmt_copy_encoder_config_t copy_encoder_config = {};
+    TEST_ESP_OK(rmt_new_copy_encoder(&copy_encoder_config, &ctx.encoder));
+
+    for (int core = 0; core < portNUM_PROCESSORS; core++) {
+        printf("abort loops from core %d\r\n", core);
+        TEST_ASSERT_EQUAL(pdPASS, xTaskCreatePinnedToCore(test_abort_loops_task, "abort", 4096, &ctx, 5, NULL, core));
+        TEST_ASSERT_NOT_EQUAL(0, ulTaskNotifyTake(pdFALSE, pdMS_TO_TICKS(20000)));
+        printf("%d transmissions continued after the end\r\n", ctx.still_running);
+    }
+    TEST_ASSERT_EQUAL(0, ctx.still_running);
+
+    // let the idle task delete the other ones
+    vTaskDelay(pdMS_TO_TICKS(100));
+    TEST_ESP_OK(rmt_del_channel(ctx.tx_channel));
+    TEST_ESP_OK(rmt_del_encoder(ctx.encoder));
+}
+#endif // SOC_RMT_SUPPORT_TX_LOOP_COUNT
 
 TEST_CASE("rmt tx nec with carrier", "[rmt]")
 {
