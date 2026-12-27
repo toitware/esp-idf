@@ -387,6 +387,40 @@ TEST_CASE("SPI slave abort retires transaction and permits reuse", "[spi]")
 }
 
 #if CONFIG_IDF_TARGET_ESP32
+TEST_CASE("SPI slave DMA reset only depends on the descriptors of the transfer", "[spi]")
+{
+    // The descriptors of the driver are an array without an end mark. Whatever is behind the
+    // descriptors of the transfer must not matter.
+    spi_dma_desc_t desc[3];
+    uint32_t buffer[2];
+    spi_slave_hal_context_t hal = {
+        .dmadesc_rx = desc,
+        .dmadesc_n = 2,
+        .use_dma = 1,
+        .rx_buffer = buffer,
+    };
+    for (int behind_owner = 0; behind_owner < 2; behind_owner++) {
+        for (int count = 1; count <= 2; count++) {
+            memset(desc, 0, sizeof(desc));
+            for (int i = 0; i < count - 1; i++) {
+                desc[i].next = &desc[i + 1];
+            }
+            for (int i = count; i < 3; i++) {
+                desc[i].dw0.owner = behind_owner;
+                desc[i].dw0.suc_eof = !behind_owner;
+            }
+            // All descriptors are full, and the end of the transfer is still pending.
+            TEST_ASSERT_TRUE(spi_slave_hal_dma_need_reset(&hal));
+            // The DMA has reached the end.
+            desc[count - 1].dw0.suc_eof = 1;
+            TEST_ASSERT_FALSE(spi_slave_hal_dma_need_reset(&hal));
+            // The DMA still owns the last descriptor.
+            desc[count - 1].dw0.owner = 1;
+            TEST_ASSERT_TRUE(spi_slave_hal_dma_need_reset(&hal));
+        }
+    }
+}
+
 TEST_CASE("SPI slave DMA receives exactly full buffers", "[spi]")
 {
     const size_t sizes[] = {4, 16, 4088, 4092, 4096, 4100, 4104, 8192};

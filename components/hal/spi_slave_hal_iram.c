@@ -119,18 +119,23 @@ uint32_t spi_slave_hal_get_rcv_bitlen(spi_slave_hal_context_t *hal)
 //This workaround is only for esp32
 bool spi_slave_hal_dma_need_reset(const spi_slave_hal_context_t *hal)
 {
-    bool ret;
-    ret = false;
-    if (hal->use_dma && hal->rx_buffer) {
-        int i;
-        //In case CS goes high too soon, the transfer is aborted while the DMA channel still thinks it's going. This
-        //leads to issues later on, so in that case we need to reset the channel. The state can be detected because
-        //the DMA system doesn't give back the offending descriptor; the owner is still set to DMA.
-        for (i = 0; hal->dmadesc_rx[i].dw0.suc_eof == 0 && hal->dmadesc_rx[i].dw0.owner == 0; i++) {}
-        if (hal->dmadesc_rx[i].dw0.owner) {
-            ret = true;
+    if (!hal->use_dma || !hal->rx_buffer) {
+        return false;
+    }
+    // In case CS goes high before the hardware limit, the transfer ends while the DMA channel still thinks it's going.
+    // The end of this transfer then stays pending and ends the next one after its first word, so in that case we need to
+    // reset the channel. There are two ways to detect it:
+    // - A descriptor isn't given back: its owner is still set to DMA.
+    // - All descriptors are full, but none of them is marked as the end. This happens for every transfer that fills the
+    //   buffer exactly, as the hardware limit is one word above the size of the buffer (see spi_slave_hal_rx_bitlen).
+    for (const spi_dma_desc_t *desc = hal->dmadesc_rx; desc; desc = desc->next) {
+        if (desc->dw0.owner) {
+            return true;
+        }
+        if (desc->dw0.suc_eof) {
+            return false;
         }
     }
-    return ret;
+    return true;
 }
 #endif //#if CONFIG_IDF_TARGET_ESP32
