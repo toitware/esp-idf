@@ -49,7 +49,7 @@
 
 [submodule "components/mbedtls/mbedtls"]
 	path = components/mbedtls/mbedtls
-	url = https://github.com/close2/mbedtls.git
+	url = ../../toitlang/mbedtls.git
 	branch = mbedtls-idf-6.1.1-toitlang
 
 [submodule "components/lwip/lwip"]
