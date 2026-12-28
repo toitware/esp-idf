@@ -124,7 +124,16 @@ static esp_err_t s_i2c_hw_fsm_reset(i2c_master_bus_handle_t i2c_master, bool cle
     i2c_hal_get_timing_config(hal, &timing_config);
     i2c_ll_master_get_filter(hal->dev, &filter_cfg);
 
-    // Run bus clear after reset and interrupt masking; reconnecting pins must not wake a stuck FSM.
+#if I2C_LL_SUPPORT_HW_CLR_BUS
+    // Run hardware bus clear before the peripheral reset so targets without a
+    // bus-clear completion status (such as ESP32-S2/S3) do not leave
+    // scl_rst_slv_en armed after reset returns while a target stretches SCL.
+    if (clear_bus) {
+        ret = s_i2c_master_clear_bus(i2c_master->base);
+    }
+#endif
+
+    // Run software bus clear after reset and interrupt masking; reconnecting pins must not wake a stuck FSM.
     PERIPH_RCC_ATOMIC() {
         i2c_ll_reset_register(i2c_master->base->port_num);
     }
@@ -140,9 +149,11 @@ static esp_err_t s_i2c_hw_fsm_reset(i2c_master_bus_handle_t i2c_master, bool cle
     i2c_hal_set_timing_config(hal, &timing_config);
     i2c_ll_master_set_filter(hal->dev, filter_cfg);
 
+#if !I2C_LL_SUPPORT_HW_CLR_BUS
     if (clear_bus) {
         ret = s_i2c_master_clear_bus(i2c_master->base);
     }
+#endif
 #else
     i2c_ll_master_fsm_rst(hal->dev);
     if (clear_bus) {
