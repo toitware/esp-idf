@@ -727,8 +727,8 @@ static void rmt_tx_do_transaction(rmt_tx_channel_t *tx_chan, rmt_tx_trans_desc_t
     // in DMA mode, DMA eof event plays the similar functionality to this threshold interrupt, so only enable it for non-DMA mode
     if (!channel->dma_chan) {
         // don't enable threshold interrupt with loop mode on
-        // threshold interrupt will be disabled in `rmt_encode_eof()`
-        rmt_ll_enable_interrupt(hal->regs, RMT_LL_EVENT_TX_THRES(channel_id), t->loop_count == 0);
+        // it is enabled below, after the first encoding session
+        rmt_ll_enable_interrupt(hal->regs, RMT_LL_EVENT_TX_THRES(channel_id), false);
     }
     // don't generate trans done event for loop transmission
     rmt_ll_enable_interrupt(hal->regs, RMT_LL_EVENT_TX_DONE(channel_id), t->loop_count == 0);
@@ -747,6 +747,13 @@ static void rmt_tx_do_transaction(rmt_tx_channel_t *tx_chan, rmt_tx_trans_desc_t
     t->transmitted_symbol_num = rmt_encode_check_result(tx_chan, t);
     // we're going to perform ping-pong operation, so the next encoding end position is the middle
     tx_chan->mem_end = tx_chan->ping_pong_symbols;
+    // Not earlier: the event can also be raised while the channel is idle, and the ISR must not run while the encoder is in use.
+    if (!channel->dma_chan && t->loop_count == 0 && !(t->flags.encoding_done && tx_chan->mem_off_bytes != 0)) {
+        portENTER_CRITICAL_SAFE(&group->spinlock);
+        rmt_ll_clear_interrupt_status(hal->regs, RMT_LL_EVENT_TX_THRES(channel_id));
+        rmt_ll_enable_interrupt(hal->regs, RMT_LL_EVENT_TX_THRES(channel_id), true);
+        portEXIT_CRITICAL_SAFE(&group->spinlock);
+    }
 
 #if SOC_RMT_SUPPORT_DMA
     if (channel->dma_chan) {
